@@ -1,0 +1,313 @@
+name: Build APK
+
+# Workflow universal untuk proyek Android (Gradle). Tidak butuh gradlew/gradle-wrapper.jar:
+# versi Gradle dipilih otomatis dari gradle-wrapper.properties dan versi AGP.
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      jenis:
+        description: 'Jenis build'
+        type: choice
+        options: [keduanya, debug, release]
+        default: keduanya
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  JENIS: ${{ github.event.inputs.jenis || 'keduanya' }}
+  GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+
+jobs:
+  build:
+    name: Build APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deteksi proyek
+        id: det
+        run: |
+          set -euo pipefail
+          # settings.gradle terdekat dari root (mendukung proyek di dalam subfolder)
+          SETTINGS=$(find . -maxdepth 4 \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) \
+            -not -path '*/.git/*' | awk '{ n=gsub("/","/"); print n " " $0 }' | sort -n | head -n1 | cut -d' ' -f2-)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle(.kts) tidak ditemukan. Pastikan proyek Android ada di repositori."
+            exit 1
+          fi
+          DIR=$(dirname "$SETTINGS")
+          cd "$DIR"
+
+          # modul aplikasi = build.gradle yang memakai plugin com.android.application (selain build.gradle root)
+          APPBUILD=$(grep -rlE 'com\.android\.application' --include='build.gradle' --include='build.gradle.kts' . 2>/dev/null \
+            | grep -vE '^\./build\.gradle(\.kts)?$' | head -n1 || true)
+          if [ -z "$APPBUILD" ]; then
+            echo "::error::Modul aplikasi (com.android.application) tidak ditemukan."
+            exit 1
+          fi
+
+          SDK=$(grep -ohE 'compileSdk(Version)?[ =]+[0-9]+' "$APPBUILD" | grep -oE '[0-9]+' | head -n1 || true)
+          SDK=${SDK:-34}
+
+          # versi AGP (dari build.gradle/settings atau version catalog)
+          AGP=$( { grep -hoE 'com\.android\.(application|library).{1,6}version.{1,3}[0-9]+\.[0-9]+|com\.android\.tools\.build:gradle:[0-9]+\.[0-9]+' \
+            build.gradle build.gradle.kts settings.gradle settings.gradle.kts 2>/dev/null || true; } \
+            | grep -oE '[0-9]+\.[0-9]+$' | head -n1 || true)
+          if [ -z "$AGP" ] && [ -f gradle/libs.versions.toml ]; then
+            AGP=$(grep -hoE '^agp *= *"[0-9]+\.[0-9]+' gradle/libs.versions.toml | grep -oE '[0-9]+\.[0-9]+$' | head -n1 || true)
+          fi
+          case "$AGP" in
+            7.*) REQ=7.5 ;;
+            8.0|8.1) REQ=8.0 ;;
+            8.2) REQ=8.2 ;;
+            8.3) REQ=8.4 ;;
+            8.4) REQ=8.6 ;;
+            8.5|8.6) REQ=8.7 ;;
+            8.7) REQ=8.9 ;;
+            8.8) REQ=8.10.2 ;;
+            8.9|8.10) REQ=8.11.1 ;;
+            8.11|8.12|8.13) REQ=8.13 ;;
+            9.*) REQ=9.1.0 ;;
+            *) REQ="" ;;
+          esac
+
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            GRADLE=wrapper
+          else
+            WV=""
+            if [ -f gradle/wrapper/gradle-wrapper.properties ]; then
+              WV=$(grep -oE 'gradle-[0-9]+(\.[0-9]+)+-(bin|all)' gradle/wrapper/gradle-wrapper.properties \
+                | sed -E 's/gradle-([0-9.]+)-.*/\1/' | head -n1 || true)
+            fi
+            # ambil yang tertinggi antara versi wrapper dan syarat minimal AGP; tanpa keduanya: 8.9
+            GRADLE=$(printf '%s\n' ${WV:+"$WV"} ${REQ:+"$REQ"} | sort -V | tail -n1)
+            GRADLE=${GRADLE:-8.9}
+          fi
+
+          {
+            echo "dir=$DIR"
+            echo "appbuild=$APPBUILD"
+            echo "sdk=$SDK"
+            echo "gradle=$GRADLE"
+          } >> "$GITHUB_OUTPUT"
+          echo "Proyek: $DIR | modul: $APPBUILD | compileSdk: $SDK | AGP: ${AGP:-?} | Gradle: $GRADLE"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-${{ steps.det.outputs.sdk }} build-tools;34.0.0
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.det.outputs.gradle }}
+
+      - name: Keystore debug stabil (cache)
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: debug-keystore-v1-${{ github.repository }}
+
+      - name: Siapkan keystore debug dan konfigurasi CI
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.android ~/.gradle/init.d
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          # Lint tidak boleh menggagalkan build APK (tetap bisa dijalankan terpisah)
+          cat > ~/.gradle/init.d/ci.gradle <<'EOF'
+          allprojects {
+              afterEvaluate { p ->
+                  try {
+                      if (p.plugins.hasPlugin('com.android.application') || p.plugins.hasPlugin('com.android.library')) {
+                          p.android.lint.abortOnError = false
+                          p.android.lint.checkReleaseBuilds = false
+                      }
+                  } catch (Throwable ignored) { }
+              }
+          }
+          EOF
+
+      - name: Build
+        id: build
+        run: |
+          set -uo pipefail
+          cd "${{ steps.det.outputs.dir }}"
+          CMD=gradle
+          if [ "${{ steps.det.outputs.gradle }}" = "wrapper" ]; then chmod +x gradlew; CMD=./gradlew; fi
+          case "$JENIS" in
+            debug) TASKS="assembleDebug" ;;
+            release) TASKS="assembleRelease" ;;
+            *) TASKS="assembleDebug assembleRelease" ;;
+          esac
+          LOG="$GITHUB_WORKSPACE/build.log"
+          : > "$LOG"
+          STATUS=1
+          for TRY in 1 2; do
+            $CMD $TASKS --stacktrace --console=plain 2>&1 | tee -a "$LOG"
+            STATUS=${PIPESTATUS[0]}
+            [ "$STATUS" -eq 0 ] && break
+            if [ "$TRY" -eq 1 ] && tail -n 400 "$LOG" | grep -qiE 'Could not (resolve|get|download)|Read timed out|Connection (reset|refused|timed out)|Premature end|Unable to tunnel|HTTP/1\.1 5[0-9][0-9]'; then
+              echo "::warning::Gangguan jaringan terdeteksi saat mengunduh dependensi. Mencoba sekali lagi..."
+              sleep 15
+            else
+              break
+            fi
+          done
+          exit "$STATUS"
+
+      - name: Ringkasan error
+        if: failure() && steps.build.outcome == 'failure'
+        run: |
+          {
+            echo "## Build gagal"
+            echo
+            echo '```'
+            if grep -q '^e: ' build.log; then
+              grep '^e: ' build.log | sed 's#file://##' | head -n 40
+            elif grep -q 'What went wrong' build.log; then
+              sed -n '/What went wrong/,/\* Try/p' build.log | head -n 40
+            else
+              tail -n 40 build.log
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tanda tangan, verifikasi, dan kumpulkan APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cd "${{ steps.det.outputs.dir }}"
+          BT=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n1)
+          BTD="$ANDROID_HOME/build-tools/$BT"
+          DIST="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST"
+
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEY_ALIAS:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/rilis.jks"
+            KS="$RUNNER_TEMP/rilis.jks"; KS_ALIAS="$KEY_ALIAS"; KS_PASS="$KEYSTORE_PASSWORD"
+            KEY_PASS="${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+            KUNCI_RILIS="kunci rilis (secrets)"; PAKAI_RILIS=1
+          else
+            KS="$HOME/.android/debug.keystore"; KS_ALIAS=androiddebugkey; KS_PASS=android; KEY_PASS=android
+            KUNCI_RILIS="kunci debug (stabil lewat cache)"; PAKAI_RILIS=0
+          fi
+
+          FOUND=0
+          {
+            echo "## APK hasil build"
+            echo
+            echo "| Berkas | Paket | Versi | Ukuran | SHA-256 (awal) | Tanda tangan |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          while IFS= read -r APK; do
+            case "$APK" in
+              */outputs/apk/debug/*) TIPE=debug ;;
+              */outputs/apk/release/*) TIPE=release ;;
+              *) continue ;;
+            esac
+            WORK="$RUNNER_TEMP/work-$TIPE.apk"
+            cp "$APK" "$WORK"
+            TTD="bawaan Gradle"
+            if [ "$TIPE" = release ] && { [[ "$APK" == *unsigned* ]] || [ "$PAKAI_RILIS" = 1 ]; }; then
+              "$BTD/zipalign" -f -p 4 "$WORK" "$WORK.aligned"
+              "$BTD/apksigner" sign --ks "$KS" --ks-key-alias "$KS_ALIAS" \
+                --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS" --out "$WORK.signed" "$WORK.aligned"
+              mv "$WORK.signed" "$WORK"
+              TTD="$KUNCI_RILIS"
+            fi
+            "$BTD/apksigner" verify "$WORK" || { echo "::error::Tanda tangan APK ($TIPE) tidak valid"; exit 1; }
+
+            INFO=$("$BTD/aapt2" dump badging "$WORK" 2>/dev/null || true)
+            PKG=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<<"$INFO" | head -n1)
+            VN=$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<<"$INFO" | head -n1)
+            LABEL=$(sed -n "s/^application-label:'\(.*\)'$/\1/p" <<<"$INFO" | head -n1)
+            SAFE=$(printf '%s' "${LABEL:-${PKG:-app}}" | tr -cs 'A-Za-z0-9._-' '_' | sed 's/^_//; s/_$//')
+            OUT="$DIST/${SAFE:-app}-v${VN:-0}-$TIPE.apk"
+            cp "$WORK" "$OUT"
+            SIZE=$(stat -c%s "$OUT")
+            SHA=$(sha256sum "$OUT" | cut -c1-12)
+            echo "| $(basename "$OUT") | ${PKG:-?} | ${VN:-?} | $((SIZE/1024)) KB | $SHA… | $TTD |" >> "$GITHUB_STEP_SUMMARY"
+            echo "OK: $OUT ($((SIZE/1024)) KB, $TTD)"
+            FOUND=$((FOUND+1))
+          done < <(find . -path '*/build/outputs/apk/*' -name '*.apk' | sort)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "::error::Tidak ada APK yang dihasilkan."
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: dist/*.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload mapping R8 (jika ada)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mapping
+          path: '**/build/outputs/mapping/release/mapping.txt'
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload log build
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  rilis:
+    name: Rilis GitHub
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Unduh APK
+        uses: actions/download-artifact@v4
+        with:
+          name: apk
+          path: dist
+
+      - name: Buat rilis
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.apk
+          generate_release_notes: true
+          fail_on_unmatched_files: true
