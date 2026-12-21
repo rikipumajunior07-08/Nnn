@@ -1,0 +1,132 @@
+package com.example.mediagrab
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.IOException
+import java.net.URI
+
+/** Satu pilihan unduhan dari playlist HLS (kualitas + apakah suaranya ikut). */
+data class HlsOption(
+    val url: String,          // playlist media video
+    val audioUrl: String?,    // playlist audio terpisah yang akan digabung (null = tidak ada)
+    val width: Int,
+    val height: Int,
+    val bandwidth: Long,
+    val lang: String?,
+    val hasAudio: Boolean,    // false = video saja ("Tidak ada suara")
+    val segments: Int,
+    val durationSec: Double,
+    val estBytes: Long,
+    val encrypted: Boolean
+)
+
+object HlsInfo {
+    private val client = OkHttpClient()
+
+    private fun get(url: String, headers: Map<String, String>): String {
+        val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+        return client.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+            r.body!!.string()
+        }
+    }
+
+    private fun attrs(line: String): Map<String, String> =
+        Regex("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)").findAll(line.substringAfter(':'))
+            .associate { it.groupValues[1] to it.groupValues[2].trim('"') }
+
+    private class Info(val segments: Int, val duration: Double, val encrypted: Boolean)
+
+    private fun infoOf(text: String): Info {
+        var dur = 0.0
+        var n = 0
+        var enc = false
+        for (l in text.lines()) {
+            if (l.startsWith("#EXTINF:")) {
+                dur += l.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                n++
+            } else if (l.startsWith("#EXT-X-MAP")) {
+                n++
+            } else if (l.startsWith("#EXT-X-KEY") && !l.contains("METHOD=NONE")) {
+                enc = true
+            }
+        }
+        return Info(n, dur, enc)
+    }
+
+    /** Baca playlist HLS; bila master, kembalikan semua varian kualitas (video+audio dan video saja). */
+    suspend fun load(url: String, headers: Map<String, String>): List<HlsOption> = withContext(Dispatchers.IO) {
+        val text = get(url, headers)
+        if (!text.contains("#EXT-X-STREAM-INF")) {
+            val i = infoOf(text)
+            return@withContext listOf(
+                HlsOption(url, null, 0, 0, 0L, null, true, i.segments, i.duration, 0L, i.encrypted)
+            )
+        }
+        val lines = text.lines()
+        val audios = lines.filter { it.startsWith("#EXT-X-MEDIA") }.map { attrs(it) }
+            .filter { it["TYPE"] == "AUDIO" && !it["URI"].isNullOrEmpty() }
+        val cache = HashMap<String, Info?>()
+        fun info(u: String): Info? = cache.getOrPut(u) {
+            try { infoOf(get(u, headers)) } catch (e: Exception) { null }
+        }
+
+        val seen = HashSet<String>()
+        val result = mutableListOf<HlsOption>()
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            if (!line.startsWith("#EXT-X-STREAM-INF")) continue
+            val a = attrs(line)
+            val next = lines.subList(idx + 1, lines.size)
+                .firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
+            val vUrl = URI(url).resolve(next.trim()).toString()
+            if (!seen.add(vUrl)) continue
+
+            val bw = a["BANDWIDTH"]?.toLongOrNull() ?: 0L
+            val res = a["RESOLUTION"]?.split('x')
+            val w = res?.getOrNull(0)?.toIntOrNull() ?: 0
+            val h = res?.getOrNull(1)?.toIntOrNull() ?: 0
+            val vi = info(vUrl)
+            val seg = vi?.segments ?: 0
+            val dur = vi?.duration ?: 0.0
+            val enc = vi?.encrypted ?: false
+            val est = if (dur > 0 && bw > 0) (bw * dur / 8).toLong() else 0L
+
+            val group = a["AUDIO"]
+            val cand = audios.filter { it["GROUP-ID"] == group }
+            val rend = cand.firstOrNull { it["DEFAULT"] == "YES" } ?: cand.firstOrNull()
+            if (rend != null) {
+                val aUrl = URI(url).resolve(rend["URI"]!!).toString()
+                val ai = info(aUrl)
+                val aEst = (dur * 16000).toLong()   // perkiraan audio ~128 kbps
+                result.add(
+                    HlsOption(vUrl, aUrl, w, h, bw, rend["LANGUAGE"] ?: rend["NAME"], true,
+                        seg + (ai?.segments ?: 0), dur, est + aEst, enc || (ai?.encrypted == true))
+                )
+                result.add(HlsOption(vUrl, null, w, h, bw, null, false, seg, dur, est, enc))
+            } else {
+                result.add(HlsOption(vUrl, null, w, h, bw, null, true, seg, dur, est, enc))
+            }
+        }
+        result.sortedWith(compareByDescending<HlsOption> { it.height }.thenByDescending { it.hasAudio })
+    }
+}
+
+object MediaProbe {
+    private val client = OkHttpClient()
+
+    /** Ukuran file lewat HEAD (Content-Length); -1 bila tidak diketahui. */
+    suspend fun size(url: String, headers: Map<String, String>): Long = withContext(Dispatchers.IO) {
+        try {
+            val req = Request.Builder().url(url).head()
+                .apply { headers.forEach { (k, v) -> header(k, v) } }.build()
+            client.newCall(req).execute().use { r ->
+                if (r.isSuccessful) (r.header("Content-Length")?.toLongOrNull() ?: -1L) else -1L
+            }
+        } catch (e: Exception) {
+            -1L
+        }
+    }
+}

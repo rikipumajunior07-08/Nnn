@@ -1,0 +1,646 @@
+package com.example.mediagrab
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.ViewGroup
+import android.webkit.*
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import android.widget.Toast
+import androidx.compose.runtime.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.ByteArrayInputStream
+import kotlin.math.roundToInt
+import kotlin.math.abs
+import org.json.JSONArray
+import org.json.JSONObject
+
+// Mencari <video>/<audio>/<source> dan meta og:video untuk URL yang tak berekstensi.
+private const val SCAN_JS = """
+(function(){
+  function scan(){
+    var out=[];
+    document.querySelectorAll('video,audio,source').forEach(function(e){
+      var u=e.currentSrc||e.src;
+      if(u&&u.indexOf('http')===0){
+        var p=e.parentElement;
+        var a=(e.tagName==='AUDIO')||(p&&p.tagName==='AUDIO');
+        out.push(u+'|'+(a?'audio':'video'));
+      }
+    });
+    var m=document.querySelector('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:audio"]');
+    if(m&&m.content&&m.content.indexOf('http')===0) out.push(m.content+'|video');
+    out.forEach(function(s){ MG.found(s); });
+  }
+  scan(); setTimeout(scan,3000);
+})();
+"""
+
+// Mendengarkan video/audio yang BENAR-BENAR diputar (bukan pratinjau/thumbnail) lalu memberi tahu aplikasi.
+private const val PLAY_JS = """
+(function(){
+  if(window.__mgPlay) return; window.__mgPlay=1;
+  document.addEventListener('loadstart',function(ev){ var e=ev.target; if(e&&e.tagName) e.__mgLs=Date.now(); },true);
+  document.addEventListener('playing',function(ev){
+    var e=ev.target; if(!e||(e.tagName!=='VIDEO'&&e.tagName!=='AUDIO')) return;
+    if(e.loop) return;
+    if(isFinite(e.duration)&&e.duration>0&&e.duration<10) return;
+    if(e.tagName==='VIDEO'){ var r=e.getBoundingClientRect(); if(r.width<180||r.height<100) return; }
+    if(e.muted&&e.autoplay) return;
+    var u=e.currentSrc||e.src||'';
+    MG.playing(u+'|'+(e.tagName==='AUDIO'?'audio':'video')+'|'+(e.__mgLs||0));
+  },true);
+})();
+"""
+
+private const val DESKTOP_UA =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
+const val HOME_URL = "https://duckduckgo.com"
+
+/** Satu tab browser: WebView sendiri, alamat, judul, dan media yang terdeteksi di halamannya. */
+class TabState(
+    val id: Int, private val context: Context, val prefs: Prefs, startUrl: String,
+    savedTitle: String = "", loadNow: Boolean = true, private val onChanged: () -> Unit = {}
+) {
+    var address by mutableStateOf("")
+    var title by mutableStateOf("")
+    var progress by mutableFloatStateOf(0f)
+    var canGoBack by mutableStateOf(false)
+    var desktop by mutableStateOf(false)
+    var zoomPercent by mutableIntStateOf(100)        // zoom halaman saat ini (100% = ukuran biasa)
+    private var curScale = 0f
+    val media = mutableStateListOf<MediaItem>()
+    val variants = mutableStateMapOf<String, List<HlsOption>>()   // m3u8 -> pilihan kualitas
+    val sizes = mutableStateMapOf<String, Long>()                 // url -> ukuran (byte)
+    val probed = mutableStateMapOf<String, Boolean>()             // url -> pemeriksaan selesai
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // Media hasil sniff jaringan yang BELUM ditampilkan: baru dipromosikan saat video diputar / layar diketuk.
+    private class Pending(val item: MediaItem, val ts: Long)
+    private val pending = ArrayList<Pending>()
+    var pendingCount by mutableIntStateOf(0)
+    /** Tautan yang baru ditekan lama; layar peramban menampilkan pilihannya. */
+    var longLink by mutableStateOf<String?>(null)
+    @Volatile private var pageHost: String? = null
+    @Volatile private var lastTap = 0L
+    private var downAt = 0L
+    private var downX = 0f
+    private var downY = 0f
+
+    private val main = Handler(Looper.getMainLooper())
+    private var created = false
+    private var loadFailed = false
+    private var failedUrl: String? = null
+    private var errorShown = false
+    private var pendingUrl: String? = null     // tab hasil pemulihan yang baru dimuat saat dibuka
+    private var mobileUa: String = ""
+    val webView: WebView by lazy {
+        WebView(context).also {
+            created = true
+            mobileUa = it.settings.userAgentString
+            it.setBackgroundColor(0xFF0A0A0A.toInt())
+            setup(it)
+        }
+    }
+
+    inner class Bridge {
+        @JavascriptInterface
+        fun adOn(): Boolean = prefs.adBlock
+
+        @JavascriptInterface
+        fun found(s: String) {
+            val i = s.lastIndexOf('|')
+            if (i < 0) return
+            val url = s.substring(0, i)
+            if (!url.startsWith("http")) return
+            val type = MediaSniffer.match(url) ?: if (s.substring(i + 1) == "audio") "mp3" else "mp4"
+            main.post { if (media.none { it.url == url }) addMedia(MediaItem(url, type)) }
+        }
+
+        /** Dipanggil JS saat video/audio mulai diputar: "url|jenis|waktuMulaiMuat". */
+        @JavascriptInterface
+        fun playing(s: String) {
+            val i2 = s.lastIndexOf('|')
+            if (i2 < 1) return
+            val i1 = s.lastIndexOf('|', i2 - 1)
+            if (i1 < 0) return
+            val url = s.substring(0, i1)
+            val kind = s.substring(i1 + 1, i2)
+            val start = s.substring(i2 + 1).toLongOrNull() ?: 0L
+            main.post { onPlaying(url, kind, start) }
+        }
+    }
+
+    private fun addPending(item: MediaItem, ts: Long) {
+        if (media.any { it.url == item.url } || pending.any { it.item.url == item.url }) return
+        pending.add(Pending(item, ts))
+        if (pending.size > 200) pending.removeAt(0)
+        pendingCount = pending.size
+    }
+
+    private fun promote(item: MediaItem) {
+        pending.removeAll { it.item.url == item.url }
+        pendingCount = pending.size
+        if (media.none { it.url == item.url }) addMedia(item)
+    }
+
+    /** Video diputar: tampilkan hanya media yang dimuat pemutar itu. */
+    private fun onPlaying(url: String, kind: String, start: Long) {
+        val now = System.currentTimeMillis()
+        if (url.startsWith("http")) {
+            val type = MediaSniffer.match(url) ?: if (kind == "audio") "mp3" else "mp4"
+            promote(pending.firstOrNull { it.item.url == url }?.item ?: MediaItem(url, type))
+            return
+        }
+        // blob: (hls.js / MSE): ambil playlist yang diminta sekitar saat video mulai dimuat
+        val from = if (start > 0) start - 8_000 else now - 20_000
+        val win = pending.filter { it.ts in from..now }
+        val use = win.filter { it.item.type == "m3u8" || it.item.type == "mpd" }.ifEmpty { win.takeLast(1) }
+        use.forEach { promote(it.item) }
+    }
+
+    /** Cadangan: tampilkan semua media yang ditemukan di halaman (termasuk pratinjau). */
+    fun showAllPending() {
+        pending.toList().forEach { promote(it.item) }
+    }
+
+    init {
+        if (loadNow) webView.loadUrl(startUrl)
+        else { pendingUrl = startUrl; address = startUrl; title = savedTitle }
+    }
+
+    /** Muat halaman tab hasil pemulihan (dipanggil saat tab dipilih). */
+    fun ensureLoaded() {
+        pendingUrl?.let { pendingUrl = null; webView.loadUrl(it) }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setup(wv: WebView) {
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            setSupportMultipleWindows(true)           // pop-up ditangani di onCreateWindow
+            javaScriptCanOpenWindowsAutomatically = false
+            mediaPlaybackRequiresUserGesture = true
+            setSupportZoom(true)                       // zoom dua jari + tombol zoom mode desktop
+            builtInZoomControls = true
+            displayZoomControls = false
+        }
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
+        wv.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { downAt = ev.eventTime; downX = ev.x; downY = ev.y }
+                MotionEvent.ACTION_UP ->
+                    if (ev.eventTime - downAt < 400 && abs(ev.x - downX) < 30 && abs(ev.y - downY) < 30)
+                        lastTap = System.currentTimeMillis()
+            }
+            false
+        }
+        // Tekan lama pada tautan (teks atau gambar). Selain tautan, perilaku bawaan tetap jalan.
+        wv.setOnLongClickListener {
+            val type = wv.hitTestResult.type
+            if (type != WebView.HitTestResult.SRC_ANCHOR_TYPE &&
+                type != WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) return@setOnLongClickListener false
+            val msg = Handler(Looper.getMainLooper()) { m ->
+                m.data.getString("url")?.takeIf { it.startsWith("http") }?.let { longLink = it }
+                true
+            }.obtainMessage()
+            wv.requestFocusNodeHref(msg)
+            true
+        }
+        wv.addJavascriptInterface(Bridge(), "MG")
+        // Harus jalan sebelum skrip YouTube; di WebView lama disuntik saat halaman mulai dimuat
+        val earlyScript = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        if (earlyScript) WebViewCompat.addDocumentStartJavaScript(wv, YOUTUBE_AD_JS, setOf("https://*.youtube.com"))
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onShowCustomView(view: android.view.View, callback: CustomViewCallback) {
+                val a = context as? Activity
+                if (a == null) callback.onCustomViewHidden() else Fullscreen.show(a, view, callback)
+            }
+
+            override fun onHideCustomView() { Fullscreen.hide() }
+
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                progress = newProgress / 100f
+            }
+
+            override fun onCreateWindow(
+                view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message
+            ): Boolean {
+                if (prefs.adBlock) return false              // blokir semua pop-up saat AdBlock aktif
+                val temp = WebView(context)
+                temp.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                        view.loadUrl(r.url.toString()); v.destroy(); return true
+                    }
+                }
+                (resultMsg.obj as WebView.WebViewTransport).webView = temp
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            override fun onReceivedTitle(view: WebView, t: String?) {
+                title = t ?: ""
+                History.setTitle(view.url ?: "", title)
+                onChanged()
+            }
+        }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView, request: WebResourceRequest
+            ): WebResourceResponse? {
+                val u = request.url
+                if (prefs.adBlock && AdBlocker.shouldBlock(u.host, pageHost)) {
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+                val url = u.toString()
+                MediaSniffer.match(url)?.let { type ->
+                    val item = MediaItem(url, type, request.requestHeaders)
+                    val ts = System.currentTimeMillis()
+                    // Diketuk baru-baru ini = kemungkinan besar pengguna memutar video ini
+                    val tapped = ts - lastTap < 6_000
+                    main.post {
+                        if (!prefs.detectOnPlay || tapped) promote(item) else addPending(item, ts)
+                    }
+                }
+                return null
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val s = request.url.scheme
+                if (s != "http" && s != "https") return true   // blokir intent://, market://, dll.
+                // pengalihan paksa ke domain iklan (popunder) dibatalkan
+                return prefs.adBlock && AdBlocker.shouldBlock(request.url.host, pageHost)
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (!request.isForMainFrame) return
+                val u = request.url.toString()
+                loadFailed = true
+                failedUrl = u
+                errorShown = true
+                view.loadDataWithBaseURL(
+                    u, errorHtml(u, error.errorCode, error.description?.toString() ?: ""),
+                    "text/html", "utf-8", u
+                )
+            }
+
+            override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+                curScale = newScale
+                val d = context.resources.displayMetrics.density
+                if (d > 0f) zoomPercent = (newScale / d * 100f).roundToInt()
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String) { applyDesktopViewport(view) }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                address = url
+                pageHost = Uri.parse(url).host
+                if (errorShown) errorShown = false
+                else { loadFailed = false; clearMedia() }
+                view.evaluateJavascript(PLAY_JS, null)
+                if (prefs.adBlock) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                if (!earlyScript) view.evaluateJavascript(YOUTUBE_AD_JS, null)
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                address = url
+                canGoBack = view.canGoBack()
+                // judul belum tentu milik alamat baru; diisi lewat onReceivedTitle / onPageFinished
+                if (!errorShown) History.add(url, "")
+                onChanged()
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                if (!loadFailed) History.setTitle(url, view.title ?: "")
+                applyDesktopViewport(view)
+                canGoBack = view.canGoBack()
+                view.evaluateJavascript(PLAY_JS, null)
+                if (prefs.adBlock) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+            }
+        }
+
+        // Unduhan file biasa yang dipicu situs
+        wv.setDownloadListener { url, ua, cd, mime, _ ->
+            val name = URLUtil.guessFileName(url, cd, mime)
+            download(MediaItem(url, "file", mapOf("User-Agent" to ua), name))
+        }
+    }
+
+    /** Muat ulang halaman yang tadi gagal (dipanggil saat jaringan tersedia lagi). */
+    fun retryIfFailed() {
+        if (!created || !loadFailed) return
+        failedUrl?.let { loadFailed = false; webView.loadUrl(it) }
+    }
+
+    private fun networkDiag(): String {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+            ?: return "Status jaringan tidak diketahui."
+        val n = cm.activeNetwork
+            ?: return "HP tidak terhubung ke jaringan apa pun (cek mode pesawat, data seluler, atau Wi-Fi)."
+        val c = cm.getNetworkCapabilities(n) ?: return "Status jaringan tidak diketahui."
+        val via = when {
+            c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "data seluler"
+            else -> "jaringan lain"
+        }
+        return if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+            "Terhubung lewat $via, tetapi situs ini tidak dapat dijangkau."
+        else "Terhubung lewat $via, tetapi Android menilai jaringan ini belum punya akses internet."
+    }
+
+    private fun errorHtml(url: String, code: Int, desc: String): String {
+        fun esc(t: String) = t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+        return "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>" +
+            "body{margin:0;padding:28px 22px;background:#1C1C1E;color:#F3F3F3;font-family:sans-serif}" +
+            "h1{font-size:20px;margin:0 0 8px}p,li{color:#A1A1AA;font-size:14px;line-height:1.5}" +
+            "code{color:#4CC2FF;font-size:12px;word-break:break-all}" +
+            "a.b{display:inline-block;margin-top:18px;padding:11px 20px;border-radius:6px;background:#0078D4;color:#fff;text-decoration:none;font-size:14px}" +
+            "</style></head><body><h1>Tidak dapat terhubung</h1><p>" + esc(networkDiag()) + "</p>" +
+            "<p><code>" + esc(url) + "</code><br>Kode: " + code + " - " + esc(desc) + "</p><ul>" +
+            "<li>Cek mode pesawat, data seluler, atau Wi-Fi.</li>" +
+            "<li>Izinkan MediaGrab memakai data seluler: Pengaturan &gt; Aplikasi &gt; MediaGrab &gt; Penggunaan data.</li>" +
+            "<li>Matikan Penghemat data, VPN, atau DNS pribadi sementara.</li></ul>" +
+            "<a class=\"b\" href=\"" + esc(url) + "\">Coba lagi</a></body></html>"
+    }
+
+    fun load(text: String) {
+        pendingUrl = null
+        val t = text.trim()
+        if (t.isEmpty()) return
+        val target = when {
+            t.startsWith("http://") || t.startsWith("https://") -> t
+            t.contains('.') && !t.contains(' ') -> "https://$t"
+            else -> "https://duckduckgo.com/?q=" + Uri.encode(t)
+        }
+        webView.loadUrl(target)
+    }
+
+    fun toggleDesktop() {
+        desktop = !desktop
+        webView.settings.apply {
+            userAgentString = if (desktop) DESKTOP_UA else mobileUa
+            useWideViewPort = desktop
+            loadWithOverviewMode = desktop
+        }
+        webView.reload()
+    }
+
+    /** Paksa lebar halaman desktop (mis. 1280 px) lewat meta viewport; 0 = biarkan situs menentukan. */
+    private fun applyDesktopViewport(view: WebView) {
+        val w = prefs.desktopWidth
+        if (!desktop || w <= 0) return
+        view.evaluateJavascript(
+            "(function(){var m=document.querySelector('meta[name=viewport]');" +
+                "if(!m){m=document.createElement('meta');m.name='viewport';(document.head||document.documentElement).appendChild(m);}" +
+                "m.setAttribute('content','width=" + w + ",user-scalable=yes,minimum-scale=0.1,maximum-scale=5');})();",
+            null
+        )
+    }
+
+    /** Muat ulang agar lebar desktop yang baru dipilih berlaku. */
+    fun reapplyDesktop() { if (created && desktop) webView.reload() }
+
+    fun zoomIn() { if (created) webView.zoomIn() }
+    fun zoomOut() { if (created) webView.zoomOut() }
+
+    /** Kembalikan zoom ke ukuran pas lebar layar (atau 100% bila mode desktop mati/otomatis). */
+    fun resetZoom() {
+        if (!created) return
+        val w = prefs.desktopWidth
+        val d = context.resources.displayMetrics.density
+        val fit = if (desktop && w > 0 && webView.width > 0) webView.width.toFloat() / w else d
+        if (curScale > 0f && fit > 0f) {
+            try { webView.zoomBy((fit / curScale).coerceIn(0.01f, 100f)) } catch (_: Exception) { }
+        }
+    }
+
+    fun clearData() {
+        webView.clearCache(true)
+        webView.clearHistory()
+        History.clear()
+        CookieManager.getInstance().removeAllCookies(null)
+        WebStorage.getInstance().deleteAllData()
+        Toast.makeText(context, "Cache, riwayat, dan cookie dihapus", Toast.LENGTH_SHORT).show()
+    }
+
+    fun buildHeaders(item: MediaItem): Map<String, String> {
+        val h = item.headers
+            .filterKeys { !it.equals("Range", true) && !it.equals("Accept-Encoding", true) && !it.equals("Host", true) }
+            .toMutableMap()
+        CookieManager.getInstance().getCookie(item.url)?.let { h["Cookie"] = it }
+        if (h.keys.none { it.equals("Referer", true) } && address.isNotEmpty()) h["Referer"] = address
+        if (h.keys.none { it.equals("User-Agent", true) }) h["User-Agent"] = webView.settings.userAgentString
+        return h
+    }
+
+    private fun addMedia(item: MediaItem) {
+        media.add(item)
+        probe(item)
+    }
+
+    /** Periksa media di latar belakang: varian kualitas HLS atau ukuran file. */
+    private fun probe(item: MediaItem) {
+        val h = buildHeaders(item)
+        scope.launch {
+            try {
+                if (item.type == "m3u8") variants[item.url] = HlsInfo.load(item.url, h)
+                else if (item.type != "mpd") {
+                    val len = MediaProbe.size(item.url, h)
+                    if (len > 0) sizes[item.url] = len
+                }
+            } catch (_: Exception) { }
+            probed[item.url] = true
+        }
+    }
+
+    fun clearMedia() {
+        media.clear(); variants.clear(); sizes.clear(); probed.clear()
+        pending.clear(); pendingCount = 0
+    }
+
+    /** Media yang ditampilkan: playlist varian anak dari master disembunyikan. */
+    fun visibleMedia(): List<MediaItem> {
+        val children = HashSet<String>()
+        for ((k, opts) in variants) for (o in opts) {
+            if (o.url != k) children.add(o.url)
+            o.audioUrl?.let { children.add(it) }
+        }
+        return media.filter { m ->
+            if (m.url in children) return@filter false
+            // klip HLS sangat pendek (< 10 dtk) hampir selalu pratinjau
+            val d = variants[m.url]?.maxOfOrNull { it.durationSec } ?: -1.0
+            !(prefs.hideShort && d in 0.0..10.0)
+        }
+    }
+
+    fun download(item: MediaItem, opts: DlOptions = DlOptions()) {
+        Downloader.enqueue(item.copy(headers = buildHeaders(item)), opts)
+        Toast.makeText(
+            context,
+            if (opts.startNow) "Ditambahkan ke Unduhan" else "Ditambahkan (dijeda)",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    fun destroy() {
+        scope.cancel()
+        if (!created) return
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.stopLoading()
+        webView.destroy()
+    }
+}
+
+/** Pengelola tab. Properti di bawah meneruskan ke tab yang sedang aktif. */
+class BrowserState(private val context: Context, val prefs: Prefs) {
+    private var nextId = 1
+    val tabs = mutableStateListOf<TabState>()
+    var currentIndex by mutableIntStateOf(0)
+        private set
+
+    val current: TabState get() = tabs[currentIndex.coerceIn(0, tabs.lastIndex)]
+
+    val webView: WebView get() = current.webView
+    val address: String get() = current.address
+    val progress: Float get() = current.progress
+    val canGoBack: Boolean get() = current.canGoBack
+    val desktop: Boolean get() = current.desktop
+    val media get() = current.media
+    val variants get() = current.variants
+    val sizes get() = current.sizes
+    val probed get() = current.probed
+
+    private val cm = context.getSystemService(ConnectivityManager::class.java)
+    private val netCb = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            Handler(Looper.getMainLooper()).post { if (tabs.isNotEmpty()) current.retryIfFailed() }
+        }
+    }
+
+    init { restore() }
+
+    init {
+        try { cm?.registerDefaultNetworkCallback(netCb) } catch (_: Exception) { }
+    }
+
+    fun release() {
+        try { cm?.unregisterNetworkCallback(netCb) } catch (_: Exception) { }
+    }
+
+    /** Pulihkan tab dari sesi sebelumnya; hanya tab aktif yang langsung dimuat. */
+    private fun restore() {
+        var ok = false
+        val json = prefs.loadSavedTabs()
+        if (json != null) {
+            try {
+                val o = JSONObject(json)
+                val arr = o.getJSONArray("tabs")
+                val cur = o.optInt("cur", 0).coerceIn(0, maxOf(0, arr.length() - 1))
+                for (i in 0 until arr.length()) {
+                    val t = arr.getJSONObject(i)
+                    val url = t.optString("url").ifBlank { HOME_URL }
+                    tabs.add(TabState(nextId++, context, prefs, url, t.optString("title"), false, ::persist))
+                }
+                if (tabs.isNotEmpty()) { currentIndex = cur; ok = true }
+            } catch (_: Exception) {
+                tabs.forEach { it.destroy() }
+                tabs.clear()
+            }
+        }
+        if (!ok) newTab()
+    }
+
+    /** Simpan daftar tab (alamat, judul, tab aktif) agar bisa dipulihkan. */
+    fun persist() {
+        if (tabs.isEmpty()) return
+        val arr = JSONArray()
+        for (t in tabs) {
+            val u = t.address.takeIf { it.startsWith("http") } ?: HOME_URL
+            arr.put(JSONObject().put("url", u).put("title", t.title))
+        }
+        prefs.saveTabs(JSONObject().put("cur", currentIndex).put("tabs", arr).toString())
+    }
+
+    fun newTab(url: String? = null) {
+        tabs.add(TabState(nextId++, context, prefs, url ?: HOME_URL, loadNow = false, onChanged = ::persist))
+        currentIndex = tabs.lastIndex
+        persist()
+    }
+
+    /** Buka [url] di tab baru yang langsung dimuat, tanpa pindah dari tab sekarang. */
+    fun newBackgroundTab(url: String) {
+        val tab = TabState(nextId++, context, prefs, url, loadNow = false, onChanged = ::persist)
+        tabs.add(tab)
+        tab.ensureLoaded()
+        persist()
+        Toast.makeText(context, "Dibuka di tab latar belakang", Toast.LENGTH_SHORT).show()
+    }
+
+    fun selectTab(i: Int) {
+        if (i !in tabs.indices) return
+        currentIndex = i
+        tabs[i].ensureLoaded()
+        persist()
+    }
+
+    fun closeTab(i: Int) {
+        if (i !in tabs.indices) return
+        tabs[i].destroy()
+        tabs.removeAt(i)
+        if (tabs.isEmpty()) { newTab(); return }
+        currentIndex = when {
+            currentIndex > i -> currentIndex - 1
+            currentIndex >= tabs.size -> tabs.lastIndex
+            else -> currentIndex
+        }
+        current.ensureLoaded()
+        persist()
+    }
+
+    fun closeAll() {
+        tabs.toList().forEach { it.destroy() }
+        tabs.clear()
+        newTab()
+    }
+
+    fun home() = current.load(HOME_URL)
+    fun load(text: String) = current.load(text)
+    fun toggleDesktop() = current.toggleDesktop()
+    val zoomPercent: Int get() = current.zoomPercent
+    fun zoomIn() = current.zoomIn()
+    fun zoomOut() = current.zoomOut()
+    fun resetZoom() = current.resetZoom()
+    fun setDesktopWidth(w: Int) { prefs.changeDesktopWidth(w); current.reapplyDesktop() }
+    fun clearData() = current.clearData()
+    fun clearMedia() = current.clearMedia()
+    fun showAllPending() = current.showAllPending()
+    val pendingCount get() = current.pendingCount
+    fun visibleMedia() = current.visibleMedia()
+    fun download(item: MediaItem, opts: DlOptions = DlOptions()) = current.download(item, opts)
+
+    /** Pakai [item] sebagai link baru untuk unduhan [id] yang gagal/dijeda, lalu lanjutkan. */
+    fun refresh(id: Long, item: MediaItem): String? =
+        Downloader.refreshLink(id, item.copy(headers = current.buildHeaders(item)))
+
+    fun addBookmark() {
+        val ok = prefs.addBookmark(address)
+        Toast.makeText(context, if (ok) "Markah disimpan" else "Sudah ada di markah", Toast.LENGTH_SHORT).show()
+    }
+}

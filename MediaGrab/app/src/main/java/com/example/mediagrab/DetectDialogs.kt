@@ -1,0 +1,486 @@
+package com.example.mediagrab
+
+import android.content.Intent
+import android.net.Uri
+import android.os.StatFs
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import java.net.HttpURLConnection
+import java.net.URL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+/** Satu baris pilihan di dialog "Berkas terdeteksi!". */
+data class Candidate(
+    val key: String,
+    val item: MediaItem,
+    val kind: String,
+    val resolution: String?,
+    val hasAudio: Boolean?,
+    val lang: String?,
+    val size: Long,
+    val segments: Int,
+    val durationSec: Double,
+    val loading: Boolean = false
+)
+
+fun fmtSize(b: Long): String = when {
+    b >= 1_000_000_000 -> "%.2f GB".format(b / 1e9)
+    b >= 1_000_000 -> "%.1f MB".format(b / 1e6)
+    b >= 1_000 -> "%.0f KB".format(b / 1e3)
+    else -> "$b B"
+}
+
+fun fmtDur(sec: Double): String {
+    val s = sec.toLong()
+    val h = s / 3600
+    val m = (s % 3600) / 60
+    val r = s % 60
+    return if (h > 0) "${h}j${m}m${r}s" else "${m}m${r}s"
+}
+
+internal val audioTypes = setOf("mp3", "m4a", "aac", "ogg")
+
+internal fun buildCandidates(state: BrowserState): List<Candidate> {
+    val out = mutableListOf<Candidate>()
+    var n = 0
+    for (m in state.visibleMedia()) {
+        if (m.type == "m3u8") {
+            val opts = state.variants[m.url]
+            if (opts == null) {
+                out.add(Candidate("${n++}|${m.url}", m, "HLS", null, null, null, 0L, 0, 0.0,
+                    loading = state.probed[m.url] != true))
+            } else {
+                for (o in opts) {
+                    out.add(Candidate(
+                        "${n++}|${o.url}|${o.audioUrl ?: ""}",
+                        m.copy(url = o.url, audioUrl = o.audioUrl),
+                        "HLS",
+                        if (o.width > 0) "${o.width}x${o.height}" else null,
+                        o.hasAudio, o.lang, o.estBytes, o.segments, o.durationSec
+                    ))
+                }
+            }
+        } else {
+            out.add(Candidate("${n++}|${m.url}", m, m.type.uppercase(), null, null, null,
+                state.sizes[m.url] ?: 0L, 0, 0.0))
+        }
+    }
+    return out
+}
+
+private val Orange = Color(0xFFE8A23D)
+
+private fun sanitize(s: String): String =
+    s.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
+
+internal fun baseName(title: String?, url: String): String =
+    title?.takeIf { it.isNotBlank() }?.let { sanitize(it) }
+        ?: sanitize(Uri.parse(url).lastPathSegment?.substringBeforeLast('.') ?: "media").ifEmpty { "media" }
+
+internal fun extOf(item: MediaItem, convert: Boolean): String = when {
+    item.type != "m3u8" -> item.type
+    item.audioUrl != null || convert -> "mp4"
+    else -> "ts"
+}
+
+@Composable
+private fun FooterButton(text: String, color: Color = MaterialTheme.colorScheme.primary, onClick: () -> Unit) {
+    TextButton(onClick, contentPadding = PaddingValues(horizontal = 10.dp)) {
+        Text(text, color = color, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun FlatIcon(icon: ImageVector, label: String, tint: Color = MaterialTheme.colorScheme.onSurface, onClick: () -> Unit) {
+    IconButton(onClick, modifier = Modifier.size(40.dp)) {
+        Icon(icon, label, tint = tint, modifier = Modifier.size(22.dp))
+    }
+}
+
+@Composable
+fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
+    var pick by remember { mutableStateOf<Candidate?>(null) }
+    var refreshMsg by remember { mutableStateOf<String?>(null) }
+    var filter by remember { mutableIntStateOf(0) }   // 0 semua, 1 video, 2 audio
+    var sort by remember { mutableIntStateOf(0) }     // 0 urutan temuan, 1 terbesar, 2 terkecil
+    var filterMenu by remember { mutableStateOf(false) }
+    val target by Downloader.refreshTarget.collectAsState()
+    val tg = target
+    val tgName = tg?.let { id -> Downloader.tasks.value.firstOrNull { it.id == id }?.name }
+    val all = buildCandidates(state)
+    val filtered = all.filter {
+        val audio = it.kind.lowercase() in audioTypes
+        filter == 0 || (filter == 2) == audio
+    }
+    val list = when (sort) {
+        1 -> filtered.sortedByDescending { it.size }
+        2 -> filtered.sortedBy { it.size }
+        else -> filtered
+    }
+    val line = MaterialTheme.colorScheme.outline
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.92f).padding(horizontal = 10.dp)
+        ) {
+            Column {
+                Column(Modifier.padding(start = 18.dp, end = 8.dp, top = 12.dp, bottom = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (tg != null) "Perbarui tautan" else "Berkas terdeteksi!",
+                            fontSize = 20.sp, modifier = Modifier.weight(1f)
+                        )
+                        Box {
+                            FlatIcon(Icons.Outlined.FilterAlt, "Saring", MaterialTheme.colorScheme.primary) { filterMenu = true }
+                            DropdownMenu(filterMenu, { filterMenu = false }) {
+                                listOf("Semua", "Video", "Audio").forEachIndexed { i, t ->
+                                    DropdownMenuItem(
+                                        text = { Text(if (i == filter) "✓ $t" else t) },
+                                        onClick = { filter = i; filterMenu = false }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        if (tg != null) "Pilih link baru untuk: ${tgName ?: "unduhan"}"
+                        else "Ketuk sebuah berkas untuk membuka pengaturan unduhan",
+                        fontSize = 12.sp, color = dim
+                    )
+                    refreshMsg?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
+                }
+                HorizontalDivider(color = line)
+
+                LazyColumn(Modifier.weight(1f)) {
+                    if (list.isEmpty()) item {
+                        Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                if (all.isNotEmpty()) "Tidak ada berkas untuk saringan ini."
+                                else "Putar videonya dulu, lalu buka lagi tombol ini. Media baru muncul saat video benar-benar berjalan.",
+                                fontSize = 13.sp, color = dim, textAlign = TextAlign.Center
+                            )
+                            if (all.isEmpty() && state.pendingCount > 0) {
+                                TextButton({ state.showAllPending() }) {
+                                    Text("Tampilkan semua yang ditemukan (${state.pendingCount})", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                    items(list.size, key = { list[it].key }) { i ->
+                        CandidateRow(state, list[i]) {
+                            if (tg != null) {
+                                val e = state.refresh(tg, list[i].item)
+                                refreshMsg = e
+                                if (e == null) onClose()
+                            } else pick = list[i]
+                        }
+                        HorizontalDivider(color = line)
+                    }
+                }
+
+                HorizontalDivider(color = line)
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    if (tg != null) FooterButton("BATAL PERBARUI") { Downloader.refreshTarget.value = null; refreshMsg = null }
+                    else FooterButton("BERSIHKAN SEMUA") { state.clearMedia(); onClose() }
+                    FooterButton("SORTIR") { sort = (sort + 1) % 3 }
+                    FooterButton("TUTUP", onClick = onClose)
+                }
+            }
+        }
+    }
+
+    pick?.let { c ->
+        DownloadDialog(state, c, onCancel = { pick = null }, onDone = { pick = null; onClose() })
+    }
+}
+
+@Composable
+private fun CandidateRow(state: BrowserState, c: Candidate, onClick: () -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    val clip = LocalClipboardManager.current
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    val audio = c.kind.lowercase() in audioTypes
+    val name = "${baseName(state.webView.title, c.item.url)}.${extOf(c.item, state.prefs.convertMp4)}"
+
+    Row(
+        Modifier.fillMaxWidth().clickable(enabled = !c.loading, onClick = onClick)
+            .padding(start = 18.dp, end = 4.dp, top = 12.dp, bottom = 12.dp)
+    ) {
+        Column(Modifier.width(96.dp)) {
+            Icon(
+                if (audio) Icons.Outlined.MusicNote else Icons.Outlined.Theaters,
+                null, tint = dim, modifier = Modifier.size(30.dp)
+            )
+            Text(c.kind, color = if (c.kind == "HLS") Orange else MaterialTheme.colorScheme.primary,
+                fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            if (c.size > 0) Text("~${fmtSize(c.size)}", fontSize = 12.sp, color = dim)
+            if (c.segments > 0) Text("${c.segments} bagian", fontSize = 12.sp, color = dim)
+        }
+        Column(Modifier.weight(1f)) {
+            Text(c.item.url, fontSize = 12.sp, color = dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(name, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (c.loading) Text("Memeriksa kualitas…", fontSize = 13.sp, color = dim)
+            c.lang?.let { Text("Bahasa: $it", fontSize = 13.sp) }
+            c.resolution?.let { Text("Ukuran: $it", fontSize = 13.sp) }
+            if (audio) Text("Suara saja", fontSize = 13.sp)
+            if (c.hasAudio == false) Text("Tidak ada suara", fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+            if (c.hasAudio == true && c.item.audioUrl != null) Text("Video + audio", fontSize = 13.sp)
+            if (c.durationSec > 0) Text("Durasi: ${fmtDur(c.durationSec)}", fontSize = 13.sp)
+        }
+        Box {
+            FlatIcon(Icons.Default.MoreVert, "Lainnya") { menu = true }
+            DropdownMenu(menu, { menu = false }) {
+                DropdownMenuItem(text = { Text("Unduh") }, enabled = !c.loading, onClick = { menu = false; onClick() })
+                DropdownMenuItem(text = { Text("Salin tautan") }, onClick = {
+                    menu = false; clip.setText(AnnotatedString(c.item.url))
+                })
+            }
+        }
+    }
+}
+
+/** true bila server mendukung Range (unduhan bisa dilanjutkan); null bila tidak bisa dipastikan. */
+private suspend fun canResume(url: String, headers: Map<String, String>): Boolean? = withContext(Dispatchers.IO) {
+    runCatching {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            conn.setRequestProperty("Range", "bytes=0-0")
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
+            when (conn.responseCode) { 206 -> true; 200 -> false; else -> null }
+        } finally { conn.disconnect() }
+    }.getOrNull()
+}
+
+private fun Modifier.underlined(color: Color): Modifier = drawBehind {
+    drawLine(color, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
+}
+
+@Composable
+private fun CheckRow(text: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().height(40.dp).clickable(enabled = enabled) { onChange(!checked) },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Checkbox(checked = checked, onCheckedChange = null, enabled = enabled,
+            colors = CheckboxDefaults.colors(checkedColor = MaterialTheme.colorScheme.primary))
+        Spacer(Modifier.width(12.dp))
+        Text(text, fontSize = 13.sp)
+    }
+}
+
+@Composable
+fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDone: () -> Unit) {
+    val prefs = state.prefs
+    val ctx = LocalContext.current
+    val clip = LocalClipboardManager.current
+    val isHls = c.item.type == "m3u8"
+    val merged = c.item.audioUrl != null
+
+    var url by remember { mutableStateOf(c.item.url) }
+    var editing by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
+    var connMenu by remember { mutableStateOf(false) }
+    var useTitle by remember { mutableStateOf(true) }
+    var wifiOnly by remember { mutableStateOf(false) }
+    var retry by remember { mutableStateOf(true) }
+    var convert by remember { mutableStateOf(prefs.convertMp4) }
+
+    val title = state.webView.title?.takeIf { it.isNotBlank() }
+    var name by remember { mutableStateOf(baseName(title, c.item.url)) }
+    val ext = extOf(c.item, convert)
+
+    // HLS dilanjutkan per segmen; berkas HTTP bergantung pada dukungan Range di server.
+    val resume by produceState<Boolean?>(if (isHls) true else null, url) {
+        if (!isHls) value = canResume(url, state.current.buildHeaders(c.item.copy(url = url)))
+    }
+
+    val sf = remember { runCatching { StatFs(Downloader.dir.path) }.getOrNull() }
+    val free = sf?.availableBytes ?: 0L
+    val tot = sf?.totalBytes ?: 0L
+    val pickFolder = rememberFolderPicker(prefs)
+    val folder = prefs.folderUri?.let { Folders.label(Uri.parse(it)) }
+        ?: Folders.defaultLabel(ext in audioTypes, prefs.saveToGallery)
+
+    // HLS yang dikonversi ke MP4 butuh ruang sementara sekitar dua kali lipat
+    val needed = c.size * (if (isHls && ext == "mp4") 2 else 1)
+    val tooBig = c.size > 0 && tot > 0 && needed > free - 100_000_000L
+    var confirmSpace by remember { mutableStateOf(false) }
+
+    fun go(startNow: Boolean) {
+        val full = "${name.trim().ifEmpty { "media" }}.$ext"
+        val item = c.item.copy(url = url.trim().ifEmpty { c.item.url }, name = full)
+        state.download(item, DlOptions(wifiOnly, retry, convert, startNow))
+        onDone()
+    }
+
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    val line = MaterialTheme.colorScheme.outline
+    val gold = MaterialTheme.colorScheme.primary
+    val field = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
+
+    Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+        ) {
+            Column(Modifier.padding(start = 18.dp, end = 10.dp, top = 12.dp, bottom = 4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Unduh berkas!", fontSize = 20.sp, modifier = Modifier.weight(1f))
+                    Box {
+                        FlatIcon(Icons.Outlined.Dns, "Jumlah koneksi", dim) { connMenu = true }
+                        DropdownMenu(connMenu, { connMenu = false }) {
+                            (1..8).forEach { n ->
+                                DropdownMenuItem(
+                                    text = { Text(if (n == prefs.connections) "✓ $n koneksi" else "$n koneksi") },
+                                    onClick = { prefs.changeConnections(n); connMenu = false }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            buildAnnotatedString {
+                                append("Tautan (Lanjut lagi: ")
+                                withStyle(SpanStyle(color = if (resume == true) Color(0xFF6CCB5F) else Orange)) {
+                                    append(when (resume) { true -> "Ya"; false -> "Tidak"; else -> "?" })
+                                }
+                                append(")")
+                            },
+                            fontSize = 13.sp, modifier = Modifier.weight(1f)
+                        )
+                        FlatIcon(Icons.Outlined.ContentCopy, "Salin") { clip.setText(AnnotatedString(url)) }
+                        FlatIcon(Icons.Outlined.PlayArrow, "Putar") {
+                            ctx.startActivity(Intent(ctx, PlayerActivity::class.java).putExtra("uri", url))
+                        }
+                        FlatIcon(Icons.Outlined.Share, "Bagikan") {
+                            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url)
+                            ctx.startActivity(Intent.createChooser(send, "Bagikan tautan"))
+                        }
+                        FlatIcon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, "Tampilkan tautan") {
+                            expanded = !expanded
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth().underlined(line), verticalAlignment = Alignment.CenterVertically) {
+                        if (editing) BasicTextField(url, { url = it }, textStyle = field, cursorBrush = SolidColor(gold),
+                            maxLines = 4, modifier = Modifier.weight(1f))
+                        else Text(url, fontSize = 13.sp, color = dim, maxLines = if (expanded) 8 else 1,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        FlatIcon(Icons.Outlined.Edit, "Ubah tautan") { editing = !editing }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    Text("Simpan sebagai:", fontSize = 13.sp, color = dim)
+                    Row(Modifier.padding(end = 8.dp), verticalAlignment = Alignment.Bottom) {
+                        BasicTextField(name, { name = it }, textStyle = field, cursorBrush = SolidColor(gold), maxLines = 2,
+                            modifier = Modifier.weight(1f).underlined(line).padding(vertical = 8.dp))
+                        Spacer(Modifier.width(14.dp))
+                        Text(ext, color = gold, fontSize = 14.sp, textAlign = TextAlign.Center,
+                            modifier = Modifier.width(48.dp).underlined(line).padding(vertical = 8.dp))
+                    }
+
+                    Spacer(Modifier.height(14.dp))
+                    val details = buildList {
+                        if (c.segments > 0) add("${c.segments} bagian")
+                        if (c.durationSec > 0) add("durasi: ${fmtDur(c.durationSec)}")
+                    }.joinToString(", ")
+                    val size = if (c.size > 0) "~${fmtSize(c.size)}" else "Ukuran belum diketahui"
+                    Text(if (details.isEmpty()) size else "$size ($details)", fontSize = 13.sp)
+                    if (tot > 0) Text(
+                        buildAnnotatedString {
+                            append("Penyimpanan: ")
+                            withStyle(SpanStyle(color = Orange)) { append(fmtSize(free)) }
+                            append("/${fmtSize(tot)}, ")
+                            withStyle(SpanStyle(color = Orange)) { append("%.1f%%".format(free * 100.0 / tot)) }
+                            append(" bebas")
+                        },
+                        fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp)
+                    )
+
+                    if (tooBig) Text("Ruang kosong mungkin tidak cukup (butuh sekitar ${fmtSize(needed)}).",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth().padding(end = 8.dp).underlined(line), verticalAlignment = Alignment.CenterVertically) {
+                        FlatIcon(Icons.Default.History, "Kembali ke folder bawaan", dim) { prefs.changeFolder(null) }
+                        Text(folder, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        FlatIcon(Icons.Outlined.DriveFolderUpload, "Pilih folder", dim, pickFolder)
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    CheckRow("Gunakan judul halaman web sebagai nama file", useTitle, enabled = title != null) {
+                        useTitle = it
+                        name = baseName(if (it) title else null, c.item.url)
+                    }
+                    CheckRow("Hanya Wi-Fi", wifiOnly) { wifiOnly = it }
+                    CheckRow("Coba lagi otomatis", retry) { retry = it }
+                    if (isHls) CheckRow("Konversi ke MP4", convert || merged, enabled = !merged) { convert = it }
+
+                    if (isHls && c.hasAudio == false) Text("Catatan: pilihan ini hanya video, tanpa suara.",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                    if (merged) Text("Catatan: video + audio digabung di perangkat (eksperimental).",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FooterButton("TAMBAH") { go(false) }
+                    Spacer(Modifier.weight(1f))
+                    FooterButton("BATAL", dim, onCancel)
+                    FooterButton("MULAI") { if (tooBig) confirmSpace = true else go(true) }
+                }
+            }
+        }
+    }
+
+    if (confirmSpace) AlertDialog(
+        onDismissRequest = { confirmSpace = false },
+        title = { Text("Ruang hampir penuh") },
+        text = { Text("Butuh sekitar ${fmtSize(needed)}, tersisa ${fmtSize(free)}. Unduhan bisa gagal.") },
+        confirmButton = { TextButton({ confirmSpace = false; go(true) }) { Text("Tetap mulai") } },
+        dismissButton = { TextButton({ confirmSpace = false }) { Text("Batal") } }
+    )
+}
