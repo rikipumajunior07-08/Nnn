@@ -5,12 +5,18 @@ data class MediaItem(
     val type: String,
     val headers: Map<String, String> = emptyMap(),
     val name: String? = null,
-    val audioUrl: String? = null   // playlist audio terpisah (HLS) untuk digabung
-)
+    val audioUrl: String? = null,   // playlist audio terpisah (HLS) untuk digabung
+    val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO,
+    val videoUrl: String? = null
+) {
+    val downloadVideoUrl: String get() = videoUrl ?: url
+}
+
+enum class HlsMediaKind { VIDEO, AUDIO, SUBTITLE }
 
 object MediaSniffer {
     private val regex = Regex(
-        """\.(mp4|webm|mkv|mp3|m4a|aac|ogg|m3u8|mpd)(\?.*)?$""",
+        """\.(mp4|webm|mkv|mp3|m4a|aac|ogg|vtt|srt|m3u8|mpd)(\?.*)?$""",
         RegexOption.IGNORE_CASE
     )
 

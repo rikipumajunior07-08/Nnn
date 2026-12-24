@@ -226,6 +226,7 @@ fun FloatingDownloads(
 private fun DetectedRow(state: BrowserState, c: Candidate, refresh: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val audio = c.kind.lowercase() in audioTypes
+    val subtitle = c.kind.equals("SUBTITLE", true) || c.item.type.equals("vtt", true) || c.item.type.equals("srt", true)
     val name = "${baseName(state.webView.title, c.item.url)}.${extOf(c.item, state.prefs.convertMp4)}"
     val sub = buildList {
         c.resolution?.let { add(it) }
@@ -233,6 +234,7 @@ private fun DetectedRow(state: BrowserState, c: Candidate, refresh: Boolean, onC
         if (c.size > 0) add("~${fmtSize(c.size)}")
         if (c.durationSec > 0) add(fmtDur(c.durationSec))
     }.joinToString(" • ")
+    var menu by remember { mutableStateOf(false) }
     Row(
         Modifier.fillMaxWidth().clickable(enabled = !c.loading, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
@@ -243,7 +245,10 @@ private fun DetectedRow(state: BrowserState, c: Candidate, refresh: Boolean, onC
                 .background(Brush.verticalGradient(listOf(cs.primary.copy(alpha = 0.30f), cs.primary.copy(alpha = 0.10f)))),
             contentAlignment = Alignment.Center
         ) {
-            Icon(if (audio) Icons.Default.MusicNote else Icons.Default.Movie, null, Modifier.size(18.dp), tint = cs.primary)
+            Icon(
+                when { audio -> Icons.Default.MusicNote; subtitle -> Icons.Default.Subtitles; else -> Icons.Default.Movie },
+                null, Modifier.size(18.dp), tint = cs.primary
+            )
         }
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
@@ -254,8 +259,17 @@ private fun DetectedRow(state: BrowserState, c: Candidate, refresh: Boolean, onC
             )
             if (c.hasAudio == false) Text("Tidak ada suara", fontSize = 10.sp, color = cs.error)
         }
-        Spacer(Modifier.width(6.dp))
-        GlowButton(if (refresh) "Pakai" else "Unduh", enabled = !c.loading, onClick = onClick)
+        Box {
+            IconButton(onClick = { menu = true }, enabled = !c.loading, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.MoreVert, "Lainnya", Modifier.size(18.dp), tint = cs.onSurfaceVariant)
+            }
+            DropdownMenu(menu, { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text(if (refresh) "Pakai" else "Unduh") },
+                    onClick = { menu = false; onClick() }
+                )
+            }
+        }
     }
 }
 

@@ -19,8 +19,11 @@ data class HlsOption(
     val segments: Int,
     val durationSec: Double,
     val estBytes: Long,
-    val encrypted: Boolean
-)
+    val encrypted: Boolean,
+    val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO
+) {
+    val videoUrl: String? get() = if (mediaKind == HlsMediaKind.VIDEO) url else null
+}
 
 object HlsInfo {
     private val client = OkHttpClient()
@@ -66,14 +69,16 @@ object HlsInfo {
             )
         }
         val lines = text.lines()
-        val audios = lines.filter { it.startsWith("#EXT-X-MEDIA") }.map { attrs(it) }
-            .filter { it["TYPE"] == "AUDIO" && !it["URI"].isNullOrEmpty() }
+        val renditions = lines.filter { it.startsWith("#EXT-X-MEDIA") }.map { attrs(it) }
+            .filter { !it["URI"].isNullOrEmpty() }
         val cache = HashMap<String, Info?>()
         fun info(u: String): Info? = cache.getOrPut(u) {
             try { infoOf(get(u, headers)) } catch (e: Exception) { null }
         }
 
         val seen = HashSet<String>()
+        val seenAudio = HashSet<String>()
+        val seenSubtitle = HashSet<String>()
         val result = mutableListOf<HlsOption>()
         for (idx in lines.indices) {
             val line = lines[idx]
@@ -95,22 +100,49 @@ object HlsInfo {
             val est = if (dur > 0 && bw > 0) (bw * dur / 8).toLong() else 0L
 
             val group = a["AUDIO"]
-            val cand = audios.filter { it["GROUP-ID"] == group }
-            val rend = cand.firstOrNull { it["DEFAULT"] == "YES" } ?: cand.firstOrNull()
-            if (rend != null) {
-                val aUrl = URI(url).resolve(rend["URI"]!!).toString()
-                val ai = info(aUrl)
-                val aEst = (dur * 16000).toLong()   // perkiraan audio ~128 kbps
-                result.add(
-                    HlsOption(vUrl, aUrl, w, h, bw, rend["LANGUAGE"] ?: rend["NAME"], true,
-                        seg + (ai?.segments ?: 0), dur, est + aEst, enc || (ai?.encrypted == true))
-                )
-                result.add(HlsOption(vUrl, null, w, h, bw, null, false, seg, dur, est, enc))
+            val audioRends = renditions.filter { it["TYPE"] == "AUDIO" && it["GROUP-ID"] == group }
+            if (audioRends.isNotEmpty()) {
+                val videoEst = if (dur > 0 && bw > 0)
+                    ((bw - 16_000L).coerceAtLeast(0L) * dur / 8).toLong()
+                else est
+                result.add(HlsOption(vUrl, null, w, h, bw, null, false, seg, dur, videoEst, enc))
+                audioRends.forEach { rend ->
+                    val aUrl = URI(url).resolve(rend["URI"]!!).toString()
+                    val ai = info(aUrl)
+                    val aDur = ai?.duration?.takeIf { it > 0 } ?: dur
+                    val aEst = (aDur * 16000).toLong()
+                    val lang = rend["LANGUAGE"] ?: rend["NAME"]
+                    result.add(
+                        HlsOption(vUrl, aUrl, w, h, bw, lang, true,
+                            seg + (ai?.segments ?: 0), maxOf(dur, aDur), videoEst + aEst,
+                            enc || (ai?.encrypted == true))
+                    )
+                    if (seenAudio.add(aUrl)) {
+                        result.add(HlsOption(aUrl, null, 0, 0, 0L, lang, true,
+                            ai?.segments ?: 0, aDur, aEst, ai?.encrypted ?: false, HlsMediaKind.AUDIO))
+                    }
+                }
             } else {
                 result.add(HlsOption(vUrl, null, w, h, bw, null, true, seg, dur, est, enc))
             }
+
+            val subtitleGroup = a["SUBTITLES"]
+            renditions.filter { it["TYPE"] == "SUBTITLES" && it["GROUP-ID"] == subtitleGroup }
+                .forEach { subtitle ->
+                    val subtitleUrl = URI(url).resolve(subtitle["URI"]!!).toString()
+                    if (seenSubtitle.add(subtitleUrl)) {
+                        val si = info(subtitleUrl)
+                        result.add(HlsOption(
+                            subtitleUrl, null, 0, 0, 0L,
+                            subtitle["LANGUAGE"] ?: subtitle["NAME"], true,
+                            si?.segments ?: 0, si?.duration ?: dur, 0L,
+                            si?.encrypted ?: false, HlsMediaKind.SUBTITLE
+                        ))
+                    }
+                }
         }
-        result.sortedWith(compareByDescending<HlsOption> { it.height }.thenByDescending { it.hasAudio })
+        result.sortedWith(compareBy<HlsOption> { it.mediaKind.ordinal }
+            .thenByDescending { it.height }.thenByDescending { it.hasAudio })
     }
 }
 
