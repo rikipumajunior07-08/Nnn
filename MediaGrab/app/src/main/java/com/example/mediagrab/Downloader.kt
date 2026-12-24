@@ -67,7 +67,8 @@ data class DownloadTask(
     val started: Long = 0L,         // waktu dibuat (ms)
     val ended: Long = 0L,           // waktu selesai (ms)
     val size: Long = 0L,             // ukuran file akhir (byte)
-    val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO
+    val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO,
+    val parts: Int = 0
 ) {
     val videoUrl: String? get() = url.takeIf { mediaKind == HlsMediaKind.VIDEO }
 }
@@ -180,15 +181,26 @@ object Downloader {
         return null
     }
 
-    fun remove(id: Long) {
+    fun remove(id: Long, deleteFile: Boolean = true): String? {
         jobs.remove(id)?.cancel()
         val t = tasks.value.firstOrNull { it.id == id }
-        if (t != null && t.publicUri == null) t.file.delete()   // salinan publik tidak ikut dihapus
+        if (t != null && deleteFile) {
+            try {
+                if (t.publicUri == null) {
+                    if (t.file.exists() && !t.file.delete()) return "Berkas tidak dapat dihapus"
+                } else if (app.contentResolver.delete(Uri.parse(t.publicUri), null, null) <= 0) {
+                    return "Berkas publik tidak dapat dihapus"
+                }
+            } catch (e: Exception) {
+                return e.message ?: "Berkas tidak dapat dihapus"
+            }
+        }
         if (t != null) {
             File(dir, t.file.name + ".v.tmp").delete()
             File(dir, t.file.name + ".a.tmp").delete()
             File(dir, t.file.name + ".sub.tmp").delete()
             File(dir, t.file.name + ".parts").delete()
+            File(dir, t.file.name + ".parts.tmp").delete()
             File(dir, t.file.name + ".seg").delete()
             File(dir, t.file.name + ".v.tmp.seg").delete()
             File(dir, t.file.name + ".a.tmp.seg").delete()
@@ -196,6 +208,41 @@ object Downloader {
         }
         tasks.update { l -> l.filter { it.id != id } }
         persist()
+        return null
+    }
+
+    fun rename(id: Long, name: String): String? {
+        val task = find(id) ?: return "Unduhan tidak ditemukan"
+        if (task.state == DlState.RUNNING || task.state == DlState.QUEUED) {
+            return "Jeda unduhan sebelum mengganti nama"
+        }
+        if (task.done > 0 && task.state != DlState.DONE) {
+            return "Selesaikan unduhan sebelum mengganti nama agar progres bagian tetap aman"
+        }
+        val cleanName = name.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        if (cleanName.isBlank() || cleanName == "." || cleanName == "..") return "Nama berkas tidak valid"
+        val destination = File(dir, cleanName)
+        if (tasks.value.any { it.id != id && it.file == destination } ||
+            (destination.exists() && destination != task.file)) return "Nama berkas sudah digunakan"
+        var publicUri = task.publicUri
+        if (task.publicUri == null && task.file.exists() && task.file != destination &&
+            !task.file.renameTo(destination)) return "Berkas tidak dapat diganti nama"
+        if (task.publicUri != null && task.name != cleanName) {
+            publicUri = try {
+                val uri = Uri.parse(task.publicUri)
+                val values = ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, cleanName) }
+                if (app.contentResolver.update(uri, values, null, null) > 0) task.publicUri
+                else DocumentsContract.renameDocument(app.contentResolver, uri, cleanName)?.toString()
+                    ?: return "Berkas publik tidak dapat diganti nama"
+            } catch (e: Exception) {
+                return e.message ?: "Berkas publik tidak dapat diganti nama"
+            }
+        }
+        tasks.update { list ->
+            list.map { if (it.id == id) it.copy(name = cleanName, file = destination, publicUri = publicUri) else it }
+        }
+        persist()
+        return null
     }
 
     /** Ekstrak jalur audio dari video yang sudah selesai menjadi file .m4a. */
@@ -228,7 +275,8 @@ object Downloader {
         tasks.update { l ->
             l.map {
                 if (it.id != id) it else f(it).also { n ->
-                    if (n.state != it.state || n.publicUri != it.publicUri) important = true
+                    if (n.state != it.state || n.publicUri != it.publicUri ||
+                        n.total != it.total || n.parts != it.parts) important = true
                 }
             }
         }
@@ -332,106 +380,157 @@ object Downloader {
     private fun req(url: String, headers: Map<String, String>) =
         Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
 
-    /** Unduhan HTTP: multi-koneksi (rentang byte) bila server mendukung, jika tidak satu aliran. */
+    private data class RangeProbe(val total: Long, val supportsRanges: Boolean, val acceptRanges: String?)
+
+    /** Server capabilities are taken from the actual range response, not the advertised header alone. */
+    private fun probeRange(t: DownloadTask): RangeProbe {
+        val request = req(t.url, t.headers).newBuilder().header("Range", "bytes=0-0").build()
+        client.newCall(request).execute().use { response ->
+            val advertised = response.header("Accept-Ranges")
+            if (response.code == 206) {
+                val match = Regex("""bytes\s+0-0/(\d+)""", RegexOption.IGNORE_CASE)
+                    .matchEntire(response.header("Content-Range")?.trim().orEmpty())
+                return RangeProbe(match?.groupValues?.get(1)?.toLongOrNull() ?: -1L, true, advertised)
+            }
+            return RangeProbe(response.body?.contentLength() ?: -1L, false, advertised)
+        }
+    }
+
+    /** HTTP download; only use isolated byte ranges after verifying a real 206 response. */
     private suspend fun runHttp(t: DownloadTask) {
-        val conns = prefs.connections.coerceIn(1, 8)
+        val task = find(t.id) ?: t
         val side = File(dir, t.file.name + ".parts")
-        val singlePartial = t.file.exists() && t.file.length() > 0 && !side.exists()
-        if (t.total > 0 && t.done > 0 && t.file.exists()) {
-            val nt = probeRange(t)
-            if (nt > 0 && nt != t.total) {
-                throw IOException("Ukuran berkas di link ini berbeda ($nt dari ${t.total} byte). Hapus lalu unduh ulang")
+        val fileLength = if (t.file.exists()) t.file.length() else 0L
+        val partial = side.exists() ||
+            (fileLength > 0 && (task.total <= 0 || fileLength < task.total || task.done < task.total))
+        val savedTotal = if (side.exists()) {
+            try { side.useLines { it.firstOrNull()?.toLongOrNull() } }
+            catch (e: IOException) { throw IOException("Tidak dapat membaca ukuran bagian tersimpan", e) }
+        } else null
+        val expectedTotal = task.total.takeIf { it > 0 } ?: savedTotal ?: -1L
+        val probe = try {
+            probeRange(t)
+        } catch (e: IOException) {
+            if (partial) throw IOException("Tidak dapat memvalidasi link untuk melanjutkan unduhan", e)
+            RangeProbe(-1L, false, null)
+        }
+        if (partial) {
+            if (expectedTotal <= 0) {
+                throw IOException("Ukuran berkas sebelumnya tidak diketahui; mulai ulang agar data tidak tercampur")
+            }
+            if (!probe.supportsRanges || probe.total <= 0) {
+                throw IOException("Link baru harus mendukung 206 Partial Content untuk melanjutkan dengan aman")
+            }
+            if (probe.total != expectedTotal) {
+                throw IOException("Ukuran berkas di link ini berbeda (${probe.total} dari ${expectedTotal} byte). Hapus lalu unduh ulang")
             }
         }
-        if (conns > 1 && !singlePartial) {
-            val total = probeRange(t)
-            if (total > 4L * 1024 * 1024) {
-                runHttpParallel(t, total, conns)
-                return
-            }
+        if (side.exists() && probe.supportsRanges && probe.total > 0) {
+            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 8))
+        } else if (!partial && prefs.connections > 1 && probe.supportsRanges && probe.total > 4L * 1024 * 1024) {
+            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 8))
+        } else {
+            runHttpSingle(t, probe.total)
         }
-        runHttpSingle(t)
+
+        val completed = find(t.id) ?: t
+        if (completed.total > 0 && (t.file.length() != completed.total || completed.done != completed.total)) {
+            throw IOException("Unduhan tidak lengkap: ${t.file.length()} dari ${completed.total} byte")
+        }
     }
 
-    /** Ukuran total bila server mendukung Range (206), -1 bila tidak. */
-    private fun probeRange(t: DownloadTask): Long = try {
-        val r0 = req(t.url, t.headers).newBuilder().header("Range", "bytes=0-0").build()
-        client.newCall(r0).execute().use { r ->
-            if (r.code != 206) -1L
-            else r.header("Content-Range")?.substringAfter('/')?.toLongOrNull() ?: -1L
-        }
-    } catch (e: IOException) {
-        -1L
-    }
-
-    /** Bagi file jadi [conns] rentang, unduh bersamaan ke satu file; posisi tiap bagian disimpan agar bisa dilanjutkan. */
+    /** Download a file as strict, independently resumable byte ranges. */
     private suspend fun runHttpParallel(t: DownloadTask, total: Long, conns: Int) {
-        val n = conns.coerceIn(2, 8)
-        val tries = t.retries.coerceAtLeast(1)
         val side = File(dir, t.file.name + ".parts")
+        val saved = if (side.exists()) {
+            try {
+                side.readLines()
+            } catch (e: IOException) {
+                throw IOException("Tidak dapat membaca progres tiap bagian", e)
+            }
+        } else null
+        val n = (saved?.size?.minus(1) ?: conns).coerceIn(2, 8)
         val chunk = (total + n - 1) / n
         val starts = LongArray(n) { it * chunk }
         val ends = LongArray(n) { minOf(total - 1, (it + 1) * chunk - 1) }
         val pos = AtomicLongArray(n)
 
-        var resumed = false
-        if (side.exists() && t.file.exists() && t.file.length() == total) {
-            try {
-                val ls = side.readLines()
-                if (ls.size == n + 1 && ls[0].toLong() == total) {
-                    for (i in 0 until n) pos.set(i, ls[i + 1].toLong())
-                    resumed = true
+        if (saved != null) {
+            if (!t.file.exists() || t.file.length() != total || saved.size != n + 1 ||
+                saved[0].toLongOrNull() != total) {
+                throw IOException("Data progres bagian tidak cocok; hapus unduhan lalu mulai ulang")
+            }
+            for (i in 0 until n) {
+                val offset = saved[i + 1].toLongOrNull()
+                if (offset == null || offset !in starts[i]..(ends[i] + 1)) {
+                    throw IOException("Offset bagian unduhan tidak valid")
                 }
-            } catch (_: Exception) { }
-        }
-        if (!resumed) {
+                pos.set(i, offset)
+            }
+        } else {
             for (i in 0 until n) pos.set(i, starts[i])
             RandomAccessFile(t.file, "rw").use { it.setLength(total) }
         }
 
-        fun doneBytes(): Long {
-            var s = 0L
-            for (i in 0 until n) s += pos.get(i) - starts[i]
-            return s
-        }
+        fun doneBytes(): Long = (0 until n).sumOf { pos.get(it) - starts[it] }
         fun save() {
-            try {
-                side.writeText(buildString {
-                    append(total).append('\n')
-                    for (i in 0 until n) append(pos.get(i)).append('\n')
-                })
-            } catch (_: Exception) { }
+            val snapshot = buildString {
+                append(total).append('\n')
+                for (i in 0 until n) append(pos.get(i)).append('\n')
+            }
+            RandomAccessFile(t.file, "rw").use { it.fd.sync() }
+            val tmp = File(dir, side.name + ".tmp")
+            FileOutputStream(tmp).use {
+                it.write(snapshot.toByteArray(Charsets.UTF_8))
+                it.fd.sync()
+            }
+            if (!tmp.renameTo(side)) throw IOException("Tidak dapat menyimpan progres bagian")
         }
+        if (saved == null) save()
+        change(t.id) { it.copy(total = total, parts = n) }
 
         suspend fun worker(i: Int) {
-            var attempt = 0
+            var failures = 0
             while (pos.get(i) <= ends[i]) {
                 currentCoroutineContext().ensureActive()
+                val start = pos.get(i)
                 try {
-                    val r0 = req(t.url, t.headers).newBuilder()
-                        .header("Range", "bytes=${pos.get(i)}-${ends[i]}").build()
-                    client.newCall(r0).execute().use { resp ->
-                        if (resp.code != 206) throw IOException("Server tidak mendukung Range (HTTP ${resp.code})")
-                        val body = resp.body ?: throw IOException("Respons kosong")
+                    val request = req(t.url, t.headers).newBuilder()
+                        .header("Range", "bytes=$start-${ends[i]}").build()
+                    client.newCall(request).execute().use { response ->
+                        if (response.code != 206) throw IOException("Server tidak mendukung Range (HTTP ${response.code})")
+                        val range = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+                            .matchEntire(response.header("Content-Range")?.trim().orEmpty())
+                        val rangeStart = range?.groupValues?.get(1)?.toLongOrNull()
+                        val rangeEnd = range?.groupValues?.get(2)?.toLongOrNull()
+                        val rangeTotal = range?.groupValues?.get(3)?.toLongOrNull()
+                        if (rangeStart != start || rangeEnd != ends[i] || rangeTotal != total) {
+                            throw IOException("Rentang byte yang dikirim server tidak sesuai")
+                        }
+                        val expected = ends[i] - start + 1
+                        val body = response.body ?: throw IOException("Respons kosong")
+                        if (body.contentLength() >= 0 && body.contentLength() != expected) {
+                            throw IOException("Panjang bagian dari server tidak sesuai")
+                        }
                         RandomAccessFile(t.file, "rw").use { raf ->
-                            raf.seek(pos.get(i))
-                            val buf = ByteArray(64 * 1024)
-                            body.byteStream().use { inp ->
+                            raf.seek(start)
+                            val buffer = ByteArray(64 * 1024)
+                            body.byteStream().use { input ->
                                 while (pos.get(i) <= ends[i]) {
                                     currentCoroutineContext().ensureActive()
-                                    val want = minOf(buf.size.toLong(), ends[i] - pos.get(i) + 1).toInt()
-                                    val k = inp.read(buf, 0, want)
-                                    if (k < 0) break
-                                    raf.write(buf, 0, k)
-                                    pos.addAndGet(i, k.toLong())
-                                    attempt = 0
+                                    val remaining = ends[i] - pos.get(i) + 1
+                                    val count = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+                                    if (count < 0) break
+                                    raf.write(buffer, 0, count)
+                                    pos.addAndGet(i, count.toLong())
                                 }
                             }
                         }
-                        if (pos.get(i) <= ends[i]) throw IOException("Koneksi terputus")
+                        if (pos.get(i) != ends[i] + 1) throw IOException("Bagian terputus sebelum selesai")
                     }
+                    failures = 0
                 } catch (e: IOException) {
-                    if (++attempt >= tries) throw e
+                    if (++failures > 5) throw e
                     delay(1000)
                 }
             }
@@ -440,21 +539,22 @@ object Downloader {
         try {
             coroutineScope {
                 val progress = launch {
-                    var lastT = System.nanoTime()
-                    var lastB = doneBytes()
+                    var lastTime = System.nanoTime()
+                    var lastBytes = doneBytes()
                     while (true) {
                         delay(500)
                         val now = System.nanoTime()
-                        val d = doneBytes()
-                        val sp = ((d - lastB) * 1_000_000_000L) / maxOf(1L, now - lastT)
-                        change(t.id) { it.copy(done = d, total = total, speed = sp) }
+                        val bytes = doneBytes()
+                        val speed = ((bytes - lastBytes) * 1_000_000_000L) / maxOf(1L, now - lastTime)
+                        change(t.id) { it.copy(done = bytes, total = total, speed = speed, parts = n) }
                         save()
-                        lastT = now; lastB = d
+                        lastTime = now
+                        lastBytes = bytes
                     }
                 }
-                val ws = (0 until n).map { i -> async { worker(i) } }
+                val workers = (0 until n).map { i -> async { worker(i) } }
                 try {
-                    ws.forEach { it.await() }
+                    workers.forEach { it.await() }
                 } finally {
                     progress.cancel()
                 }
@@ -462,46 +562,79 @@ object Downloader {
         } finally {
             save()
         }
-        side.delete()
-        change(t.id) { it.copy(done = total, total = total, speed = 0) }
+
+        if ((0 until n).any { pos.get(it) != ends[it] + 1 } || doneBytes() != total ||
+            !t.file.exists() || t.file.length() != total) {
+            throw IOException("Pemeriksaan integritas unduhan gagal")
+        }
+        change(t.id) { it.copy(done = total, total = total, speed = 0, parts = n) }
     }
 
-    /** Unduhan HTTP satu aliran, bisa dilanjutkan (Range). */
-    private suspend fun runHttpSingle(t: DownloadTask) {
+    /** Single stream with strict Content-Range validation when resuming. */
+    private suspend fun runHttpSingle(t: DownloadTask, probedTotal: Long) {
         val existing = if (t.file.exists()) t.file.length() else 0L
-        val r0 = req(t.url, t.headers)
-        val r = if (existing > 0) r0.newBuilder().header("Range", "bytes=$existing-").build() else r0
-        client.newCall(r).execute().use { resp ->
-            if (resp.code == 416) return                 // sudah lengkap
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-            val body = resp.body ?: throw IOException("Respons kosong")
-            val resumed = resp.code == 206
+        val request = req(t.url, t.headers).newBuilder().apply {
+            if (existing > 0) header("Range", "bytes=$existing-")
+        }.build()
+        client.newCall(request).execute().use { response ->
+            if (response.code == 416) {
+                if (t.total > 0 && existing == t.total && t.done == t.total) return
+                throw IOException("Server menolak rentang resume; unduhan tidak lengkap")
+            }
+            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Respons kosong")
+            val resumed = response.code == 206
+            val range = if (resumed) {
+                Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+                    .matchEntire(response.header("Content-Range")?.trim().orEmpty())
+                    ?: throw IOException("Content-Range tidak valid")
+            } else null
+            if (resumed && range?.groupValues?.get(1)?.toLongOrNull() != existing) {
+                throw IOException("Server melanjutkan dari offset yang salah")
+            }
             val base = if (resumed) existing else 0L
-            val len = body.contentLength()
-            val total = if (len > 0) len + base else -1L
+            val total = if (resumed) range?.groupValues?.get(3)?.toLongOrNull() ?: -1L
+                else body.contentLength().takeIf { it > 0 } ?: probedTotal
+            if (t.total > 0 && total > 0 && t.total != total) {
+                throw IOException("Ukuran berkas berubah saat unduhan berlangsung")
+            }
+            val expectedBody = if (resumed) {
+                val end = range?.groupValues?.get(2)?.toLongOrNull() ?: -1L
+                if (end < base) throw IOException("Rentang resume tidak valid")
+                end - base + 1
+            } else total
+            if (body.contentLength() >= 0 && expectedBody > 0 && body.contentLength() != expectedBody) {
+                throw IOException("Panjang respons tidak sesuai ukuran berkas")
+            }
+            change(t.id) { it.copy(total = total, parts = 1) }
             var done = base
-            var lastT = System.nanoTime()
-            var lastB = done
-            FileOutputStream(t.file, resumed).use { out ->
-                body.byteStream().use { inp ->
-                    val buf = ByteArray(64 * 1024)
+            var lastTime = System.nanoTime()
+            var lastBytes = done
+            FileOutputStream(t.file, resumed).use { output ->
+                body.byteStream().use { input ->
+                    val buffer = ByteArray(64 * 1024)
                     while (true) {
                         currentCoroutineContext().ensureActive()
-                        val n = inp.read(buf)
-                        if (n < 0) break
-                        out.write(buf, 0, n)
-                        done += n
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                        done += count
                         val now = System.nanoTime()
-                        if (now - lastT > 500_000_000L) {
-                            val sp = ((done - lastB) * 1_000_000_000L) / (now - lastT)
-                            val d = done
-                            change(t.id) { it.copy(done = d, total = total, speed = sp) }
-                            lastT = now; lastB = done
+                        if (now - lastTime > 500_000_000L) {
+                            val speed = ((done - lastBytes) * 1_000_000_000L) / (now - lastTime)
+                            change(t.id) { it.copy(done = done, total = total, speed = speed, parts = 1) }
+                            lastTime = now
+                            lastBytes = done
                         }
                     }
                 }
             }
-            change(t.id) { it.copy(done = done, total = if (total > 0) total else done) }
+            if (expectedBody > 0 && done - base != expectedBody) {
+                change(t.id) { it.copy(done = done, total = total) }
+                throw IOException("Unduhan terputus: bagian hanya ${done - base} dari $expectedBody byte")
+            }
+            if (total > 0 && done != total) throw IOException("Ukuran akhir tidak cocok dengan Content-Length")
+            change(t.id) { it.copy(done = done, total = if (total > 0) total else done, speed = 0, parts = 1) }
         }
     }
 
@@ -817,6 +950,7 @@ object Downloader {
                 put("mediaKind", t.mediaKind.name)
                 put("retries", t.retries); put("convert", t.convert)
                 put("started", t.started); put("ended", t.ended); put("size", t.size)
+                put("parts", t.parts)
             })
         }
         store.edit().putString("tasks", arr.toString()).apply()
@@ -845,7 +979,8 @@ object Downloader {
                     convert = o.optBoolean("convert", true),
                     started = o.optLong("started", 0L),
                     ended = o.optLong("ended", 0L),
-                    size = o.optLong("size", 0L)
+                    size = o.optLong("size", 0L),
+                    parts = o.optInt("parts", 0)
                 )
             }
             tasks.value = list
