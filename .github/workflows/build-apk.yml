@@ -261,7 +261,7 @@ jobs:
             exit 1
           fi
 
-      -       - name: Buat atau perbarui rilis latest
+      - name: Buat atau perbarui rilis latest
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
