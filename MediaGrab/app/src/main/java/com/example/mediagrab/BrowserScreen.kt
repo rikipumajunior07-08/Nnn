@@ -219,6 +219,11 @@ fun BrowserScreen(
                         DropdownMenuItem(text = { Text("Tab baru") }, onClick = { showMenu = false; state.newTab() })
                         DropdownMenuItem(text = { Text("Daftar tab (${state.tabs.size})") }, onClick = { showMenu = false; showTabs = true })
                         DropdownMenuItem(text = { Text("Unduhan") }, onClick = { showMenu = false; onOpenDownloads() })
+                        DropdownMenuItem(
+                            text = { Text("Mode Verifikasi / Fix Cloudflare") },
+                            trailingIcon = { Switch(checked = tab.verificationMode, onCheckedChange = null) },
+                            onClick = { showMenu = false; tab.toggleVerificationMode() }
+                        )
                         DropdownMenuItem(text = { Text("Simpan markah") }, onClick = { showMenu = false; state.addBookmark() })
                         DropdownMenuItem(text = { Text("Markah") }, onClick = { showMenu = false; showBookmarks = true })
                         DropdownMenuItem(text = { Text("Riwayat") }, onClick = { showMenu = false; showHistory = true })

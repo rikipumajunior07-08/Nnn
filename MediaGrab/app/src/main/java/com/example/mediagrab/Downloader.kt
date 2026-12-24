@@ -43,6 +43,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.URI
+import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLongArray
@@ -403,6 +404,137 @@ object Downloader {
     private fun req(url: String, headers: Map<String, String>) =
         Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
 
+    private data class DriveResolution(val url: String, val name: String?)
+
+    private fun driveId(url: String): String? {
+        val uri = Uri.parse(url)
+        val host = uri.host?.lowercase() ?: return null
+        if (host != "drive.google.com" && host != "drive.usercontent.google.com") return null
+        return Regex("""/file/d/([^/]+)""").find(uri.path.orEmpty())?.groupValues?.get(1)
+            ?: uri.getQueryParameter("id")
+    }
+
+    private fun driveDownloadUrl(id: String, resourceKey: String?, confirm: String = "t"): String =
+        Uri.parse("https://drive.usercontent.google.com/download").buildUpon()
+            .appendQueryParameter("id", id)
+            .appendQueryParameter("export", "download")
+            .appendQueryParameter("confirm", confirm)
+            .apply { resourceKey?.let { appendQueryParameter("resourcekey", it) } }
+            .build().toString()
+
+    private fun dispositionName(value: String?): String? {
+        if (value.isNullOrBlank()) return null
+        val extended = Regex("""filename\*\s*=\s*(?:UTF-8''|[^']*'[^']*')?([^;]+)""", RegexOption.IGNORE_CASE)
+            .find(value)?.groupValues?.get(1)?.trim()?.trim('"')
+        val plain = Regex("""filename\s*=\s*"?([^";]+)""", RegexOption.IGNORE_CASE)
+            .find(value)?.groupValues?.get(1)?.trim()
+        val raw = extended ?: plain ?: return null
+        return try { URLDecoder.decode(raw, Charsets.UTF_8.name()) } catch (_: IllegalArgumentException) { raw }
+    }
+
+    private fun htmlDriveName(html: String): String? {
+        val title = Regex("""(?is)<title[^>]*>(.*?)</title>""").find(html)
+            ?.groupValues?.get(1)?.replace(Regex("""<[^>]+>"""), "")?.trim()
+            ?.replace("&amp;", "&")?.replace("&quot;", "\"")?.replace("&#39;", "'")
+            ?.removeSuffix(" - Google Drive")?.trim()
+        return title?.takeIf { it.isNotBlank() && it != "Google Drive" }
+            ?: Regex("(?is)[\"']name[\"']\\s*:\\s*[\"']([^\"']+)[\"']")
+                .find(html)?.groupValues?.get(1)
+    }
+
+    private fun readPrefix(input: java.io.InputStream, maxBytes: Int = 512 * 1024): String {
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (output.size() < maxBytes) {
+            val count = input.read(buffer, 0, minOf(buffer.size, maxBytes - output.size()))
+            if (count < 0) break
+            output.write(buffer, 0, count)
+        }
+        return output.toString(Charsets.UTF_8.name())
+    }
+
+    /** Resolve Drive's warning page before handing the URL to the range/multipart downloader. */
+    private suspend fun resolveDrive(url: String, headers: Map<String, String>): DriveResolution? {
+        val id = driveId(url) ?: return null
+        val original = Uri.parse(url)
+        var target = driveDownloadUrl(id, original.getQueryParameter("resourcekey"))
+        var pageName: String? = null
+        repeat(3) {
+            client.newCall(req(target, headers)).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Google Drive HTTP ${response.code}")
+                val finalUrl = response.request.url.toString()
+                val body = response.body ?: throw IOException("Respons Google Drive kosong")
+                val headerName = dispositionName(response.header("Content-Disposition"))
+                if (headerName != null) return DriveResolution(finalUrl, headerName)
+                val type = body.contentType()?.toString().orEmpty()
+                if (!type.contains("text/html", ignoreCase = true)) return DriveResolution(finalUrl, pageName)
+                val html = readPrefix(body.byteStream())
+                pageName = htmlDriveName(html) ?: pageName
+                val form = Regex("""(?is)<form\b([^>]*)>(.*?)</form>""").find(html)
+                val attrs = Regex("""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+                val formAttrs = form?.groupValues?.get(1)?.let { tag ->
+                    attrs.findAll(tag).associate { m ->
+                        m.groupValues[1].lowercase() to (m.groupValues[2].ifEmpty { m.groupValues[3].ifEmpty { m.groupValues[4] } })
+                    }
+                }.orEmpty()
+                val inputs = form?.groupValues?.get(2)?.let { content ->
+                    Regex("""(?is)<input\b([^>]*)>""").findAll(content).mapNotNull { input ->
+                        val values = attrs.findAll(input.groupValues[1]).associate { m ->
+                            m.groupValues[1].lowercase() to (m.groupValues[2].ifEmpty { m.groupValues[3].ifEmpty { m.groupValues[4] } })
+                        }
+                        val name = values["name"]
+                        val value = values["value"]
+                        if (name.isNullOrBlank() || value == null) null else name to value
+                    }.toList()
+                }.orEmpty()
+                val confirmation = inputs.firstOrNull {
+                    it.first.equals("confirm", true) || it.first.equals("uuid", true)
+                }?.second ?: Regex("""(?i)[?&](?:confirm|uuid)=([A-Za-z0-9_-]+)""")
+                    .find(html)?.groupValues?.get(1)
+                val warning = html.contains("can't scan this file for viruses", true) ||
+                    html.contains("cannot scan this file for viruses", true) ||
+                    confirmation != null || form != null
+                if (!warning) throw IOException("Google Drive mengembalikan halaman HTML, bukan berkas")
+                if (form != null && formAttrs["action"].orEmpty().isNotBlank()) {
+                    val action = URI(finalUrl).resolve(formAttrs.getValue("action").replace("&amp;", "&")).toString()
+                    val actionUri = Uri.parse(action)
+                    val fields = inputs.toMap()
+                    val builder = actionUri.buildUpon().clearQuery()
+                    actionUri.queryParameterNames.forEach { name ->
+                        if (name !in fields) actionUri.getQueryParameters(name)
+                            .forEach { value -> builder.appendQueryParameter(name, value) }
+                    }
+                    fields.forEach { (name, value) -> builder.appendQueryParameter(name, value) }
+                    target = builder.build().toString()
+                } else {
+                    target = driveDownloadUrl(id, original.getQueryParameter("resourcekey"), confirmation ?: "t")
+                }
+            }
+        }
+        throw IOException("Google Drive masih meminta konfirmasi unduhan")
+    }
+
+    private fun applyDriveMetadata(task: DownloadTask, resolution: DriveResolution): DownloadTask {
+        val safeName = resolution.name?.substringAfterLast('/')?.substringAfterLast('\\')
+            ?.replace(Regex("""[\\/:*?"<>|]"""), "_")?.take(180)?.takeIf { it.isNotBlank() }
+        val newName = safeName ?: task.name
+        val newFile = if (newName != task.name) uniqueFile(newName) else task.file
+        if (newFile != task.file) {
+            if (task.file.exists() && !task.file.renameTo(newFile)) {
+                throw IOException("Tidak dapat mengganti nama berkas unduhan Google Drive")
+            }
+            val oldParts = File(dir, task.file.name + ".parts")
+            val newParts = File(dir, newFile.name + ".parts")
+            if (oldParts.exists() && !oldParts.renameTo(newParts)) {
+                if (newFile.exists()) newFile.renameTo(task.file)
+                throw IOException("Tidak dapat memindahkan data unduhan Google Drive")
+            }
+        }
+        change(task.id) { it.copy(url = resolution.url, name = newName, file = newFile) }
+        persist()
+        return find(task.id) ?: task.copy(url = resolution.url, name = newName, file = newFile)
+    }
+
     private data class RangeProbe(val total: Long, val supportsRanges: Boolean, val acceptRanges: String?)
 
     /** Server capabilities are taken from the actual range response, not the advertised header alone. */
@@ -420,7 +552,9 @@ object Downloader {
     }
 
     /** HTTP download; only use isolated byte ranges after verifying a real 206 response. */
-    private suspend fun runHttp(t: DownloadTask) {
+    private suspend fun runHttp(t0: DownloadTask) {
+        var t = t0
+        resolveDrive(t.url, t.headers)?.let { t = applyDriveMetadata(t, it) }
         if (!t.audioUrl.isNullOrBlank()) {
             val videoTmp = File(dir, t.file.name + ".v.tmp")
             val audioTmp = File(dir, t.file.name + ".a.tmp")
@@ -767,17 +901,33 @@ object Downloader {
         val completed = AtomicLong(0L)
 
         suspend fun downloadSegments(urls: List<String>, file: File) {
+            var successful = 0
+            var missing = 0
             FileOutputStream(file).use { output ->
                 for (url in urls) {
                     currentCoroutineContext().ensureActive()
-                    client.newCall(req(url, task.headers)).execute().use { response ->
-                        if (!response.isSuccessful) throw IOException("HTTP ${response.code} saat mengunduh segmen DASH")
-                        response.body?.byteStream()?.use { input -> input.copyTo(output) }
-                            ?: throw IOException("Segmen DASH kosong")
+                    var bytes: ByteArray? = null
+                    repeat(task.retries.coerceAtLeast(1)) { attempt ->
+                        if (bytes != null) return@repeat
+                        try {
+                            client.newCall(req(url, task.headers)).execute().use { response ->
+                                if (!response.isSuccessful) throw IOException("HTTP ${response.code} saat mengunduh segmen DASH")
+                                bytes = response.body?.bytes() ?: throw IOException("Segmen DASH kosong")
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: IOException) {
+                            if (attempt + 1 < task.retries.coerceAtLeast(1)) delay(1000)
+                        }
                     }
+                    bytes?.let { output.write(it); successful++ } ?: run { missing++ }
                     val done = completed.incrementAndGet()
                     change(task.id) { it.copy(done = done, total = total, parts = done.toInt()) }
                 }
+            }
+            if (missing > 20 || successful.toDouble() / urls.size <= 0.95) {
+                file.delete()
+                throw IOException("Segmen DASH gagal: hanya $successful dari ${urls.size} berhasil")
             }
         }
 
@@ -860,22 +1010,33 @@ object Downloader {
             count.addAndGet(skip.toLong())
             if (skip > 0) change(t0.id) { it.copy(done = count.get(), total = total) }
             coroutineScope {
-                val window = ArrayDeque<Deferred<ByteArray>>()
+                val window = ArrayDeque<Deferred<ByteArray?>>()
                 var next = skip
                 FileOutputStream(f, skip > 0).use { out ->
                     var written = skip
+                    var successful = skip
+                    var missing = 0
                     var lastSave = 0L
                     fun save() {
+                        if (missing > 0) { side.delete(); return }
                         try { side.writeText("$written\n${f.length()}\n") } catch (_: Exception) { }
                     }
                     try {
                         while (written < list.size) {
                             while (window.size < conns && next < list.size) {
                                 val s = list[next++]
-                                window.addLast(async { getSeg(s) })
+                                window.addLast(async {
+                                    try { getSeg(s) }
+                                    catch (e: CancellationException) { throw e }
+                                    catch (_: IOException) { null }
+                                })
                             }
                             currentCoroutineContext().ensureActive()
-                            out.write(window.removeFirst().await())
+                            val bytes = window.removeFirst().await()
+                            if (bytes != null) {
+                                out.write(bytes)
+                                successful++
+                            } else missing++
                             written++
                             val c = count.incrementAndGet()
                             change(t0.id) { it.copy(done = maxOf(it.done, c), total = total) }
@@ -884,6 +1045,11 @@ object Downloader {
                         }
                     } finally {
                         save()
+                    }
+                    if (missing > 20 || successful.toDouble() / list.size <= 0.95) {
+                        f.delete()
+                        side.delete()
+                        throw IOException("Segmen HLS gagal: hanya $successful dari ${list.size} berhasil")
                     }
                 }
             }
