@@ -261,12 +261,15 @@ jobs:
             exit 1
           fi
 
-      - name: Buat atau perbarui rilis latest
-        if: github.ref == 'refs/tags/latest'
+      -       - name: Buat atau perbarui rilis latest
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          files: MediaGrab/app/build/outputs/apk/release/*.apk
+          name: Latest Build
+          files: dist/*.apk
+          prerelease: false
+          draft: false
           generate_release_notes: true
           overwrite_files: true
           fail_on_unmatched_files: true
