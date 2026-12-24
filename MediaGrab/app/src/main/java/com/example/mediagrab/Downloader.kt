@@ -929,9 +929,12 @@ object Downloader {
             throw IOException("Stream terenkripsi, tidak didukung")
         val items = mutableListOf<String>()
         val mapUri = Regex("#EXT-X-MAP:.*URI=\"([^\"]+)\"").find(text)?.groupValues?.get(1)
-        if (mapUri != null) items.add(resolveMediaUrl(playUrl, mapUri))
+        val initSegment = mapUri?.let { resolveMediaUrl(playUrl, it) }
+        if (initSegment != null) items.add(initSegment)
         text.lines().filter { it.isNotBlank() && !it.startsWith("#") }
-            .forEach { items.add(resolveMediaUrl(playUrl, it.trim())) }
+            .map { resolveMediaUrl(playUrl, it.trim()) }
+            .filter { it != initSegment }
+            .forEach { items.add(it) }
         if (items.size <= (if (mapUri != null) 1 else 0)) throw IOException("Tidak ada segmen")
         return items to (mapUri != null)
     }
@@ -1117,7 +1120,10 @@ object Downloader {
                 mux(null, audioTmp, t.file)
             } catch (e: Exception) {
                 t.file.delete()
-                throw IOException("Gagal menggabung trek audio")
+                throw IOException(
+                    "Gagal menggabung trek audio (${e.javaClass.simpleName}: ${e.message})",
+                    e
+                )
             }
             audioTmp.delete()
             File(dir, audioTmp.name + ".seg").delete()
@@ -1137,7 +1143,10 @@ object Downloader {
                 mux(vTmp, aTmp, t.file)
             } catch (e: Exception) {
                 t.file.delete()      // bagian sementara dipertahankan: "Lanjut" cukup menggabung ulang
-                throw IOException("Gagal menggabung video dan audio")
+                throw IOException(
+                    "Gagal menggabung video dan audio (${e.javaClass.simpleName}: ${e.message})",
+                    e
+                )
             }
             vTmp.delete(); aTmp.delete()
             File(dir, vTmp.name + ".seg").delete()
@@ -1214,6 +1223,7 @@ object Downloader {
 
             val buf = ByteBuffer.allocate(8 shl 20)
             val info = MediaCodec.BufferInfo()
+            val lastPtsByTrack = LongArray(tracks) { -1L }
             while (true) {
                 var best = -1
                 var bestT = Long.MAX_VALUE
@@ -1229,7 +1239,17 @@ object Downloader {
                     buf.clear()
                     val n = ex.readSampleData(buf, 0)
                     if (n >= 0) {
-                        info.set(0, n, bestT, ex.sampleFlags)
+                        var pts = bestT
+                        if (pts <= lastPtsByTrack[dst]) {
+                            pts = lastPtsByTrack[dst] + 1L
+                        }
+                        lastPtsByTrack[dst] = pts
+                        val flags = if ((ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                            MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        } else {
+                            0
+                        }
+                        info.set(0, n, pts, flags)
                         muxer.writeSampleData(dst, buf, info)
                     }
                 }
