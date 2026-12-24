@@ -28,22 +28,59 @@ import kotlin.math.abs
 import org.json.JSONArray
 import org.json.JSONObject
 
-// Mencari <video>/<audio>/<source> dan meta og:video untuk URL yang tak berekstensi.
+private const val SNIFFER_JS = """
+(function(){
+  if(window.__mgSniffer) return; window.__mgSniffer=1;
+  function report(url,kind,mime,label){
+    if(!url||!/^https?:/i.test(url)||!window.MG) return;
+    MG.found(JSON.stringify({url:url,kind:kind||'',mime:mime||'',label:label||'',referrer:document.referrer||''}));
+  }
+  function scan(){
+    document.querySelectorAll('video,audio,source,track').forEach(function(e){
+      var u=e.currentSrc||e.src;
+      if(!u) return;
+      var tag=e.tagName.toLowerCase(), parent=e.parentElement;
+      var audio=tag==='audio'||(parent&&parent.tagName==='AUDIO');
+      var label=e.srclang||e.label||'';
+      report(u,tag==='track'?'subtitle':audio?'audio':'video','',label);
+    });
+    document.querySelectorAll('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:audio"]').forEach(function(e){
+      report(e.content,'video','','');
+    });
+  }
+  var fetch0=window.fetch;
+  if(fetch0) window.fetch=function(){
+    var input=arguments[0], requested=typeof input==='string'?input:(input&&input.url)||'';
+    return fetch0.apply(this,arguments).then(function(response){
+      report(response.url||requested,'',response.headers&&response.headers.get('content-type'),'');
+      return response;
+    });
+  };
+  var open0=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(method,url){
+    this.__mgUrl=String(url||'');
+    this.addEventListener('load',function(){
+      var mime=''; try{mime=this.getResponseHeader('content-type')||'';}catch(e){}
+      report(this.responseURL||this.__mgUrl,'',mime,'');
+    });
+    return open0.apply(this,arguments);
+  };
+  scan();
+  new MutationObserver(scan).observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['src','href']});
+})();
+"""
+
+// Mencari player, sumber dan trek subtitle di halaman serta iframe.
 private const val SCAN_JS = """
 (function(){
   function scan(){
-    var out=[];
-    document.querySelectorAll('video,audio,source').forEach(function(e){
-      var u=e.currentSrc||e.src;
-      if(u&&u.indexOf('http')===0){
-        var p=e.parentElement;
-        var a=(e.tagName==='AUDIO')||(p&&p.tagName==='AUDIO');
-        out.push(u+'|'+(a?'audio':'video'));
-      }
+    if(window.__mgSniffer)return;
+    document.querySelectorAll('video,audio,source,track').forEach(function(e){
+      var u=e.currentSrc||e.src;if(!u)return;
+      var p=e.parentElement,a=e.tagName==='AUDIO'||(p&&p.tagName==='AUDIO');
+      MG.found(JSON.stringify({url:u,kind:e.tagName==='TRACK'?'subtitle':a?'audio':'video',
+        label:e.srclang||e.label||'',referrer:document.referrer||''}));
     });
-    var m=document.querySelector('meta[property="og:video"],meta[property="og:video:url"],meta[property="og:audio"]');
-    if(m&&m.content&&m.content.indexOf('http')===0) out.push(m.content+'|video');
-    out.forEach(function(s){ MG.found(s); });
   }
   scan(); setTimeout(scan,3000);
 })();
@@ -61,7 +98,8 @@ private const val PLAY_JS = """
     if(e.tagName==='VIDEO'){ var r=e.getBoundingClientRect(); if(r.width<180||r.height<100) return; }
     if(e.muted&&e.autoplay) return;
     var u=e.currentSrc||e.src||'';
-    MG.playing(u+'|'+(e.tagName==='AUDIO'?'audio':'video')+'|'+(e.__mgLs||0));
+    MG.playing(JSON.stringify({url:u,kind:e.tagName==='AUDIO'?'audio':'video',
+      start:e.__mgLs||0,referrer:document.referrer||''}));
   },true);
 })();
 """
@@ -94,6 +132,7 @@ class TabState(
     private var curScale = 0f
     val media = mutableStateListOf<MediaItem>()
     val variants = mutableStateMapOf<String, List<HlsOption>>()   // m3u8 -> pilihan kualitas
+    val dashVariants = mutableStateMapOf<String, List<DashOption>>()
     val sizes = mutableStateMapOf<String, Long>()                 // url -> ukuran (byte)
     val probed = mutableStateMapOf<String, Boolean>()             // url -> pemeriksaan selesai
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -131,19 +170,65 @@ class TabState(
         @JavascriptInterface
         fun adOn(): Boolean = prefs.adBlock
 
+    @JavascriptInterface
+    fun backgroundOn(): Boolean = prefs.youtubeFeatures
+
+    @JavascriptInterface
+    fun youtube(json: String) {
+        val data = try { JSONObject(json) } catch (_: Exception) { return }
+        val url = data.optString("url")
+        if (!url.startsWith("http")) return
+        val mime = data.optString("mime")
+        val type = MediaSniffer.match(url, mime) ?: when {
+            mime.startsWith("audio/") -> "m4a"
+            else -> "mp4"
+        }
+        val audioUrl = data.optString("audioUrl").takeIf { it.startsWith("http") }
+        val headers = mutableMapOf("Referer" to address)
+        data.optString("referer").takeIf { it.startsWith("http") }?.let { headers["Referer"] = it }
+        val item = MediaItem(
+            url, type, headers, audioUrl = audioUrl,
+            resolution = data.optString("resolution").takeIf { it.isNotBlank() }
+        )
+        main.post { promote(item) }
+    }
+
         @JavascriptInterface
         fun found(s: String) {
-            val i = s.lastIndexOf('|')
-            if (i < 0) return
-            val url = s.substring(0, i)
+            val data = try { JSONObject(s) } catch (_: Exception) { null }
+            val url = data?.optString("url") ?: s.substringBeforeLast('|', "")
             if (!url.startsWith("http")) return
-            val type = MediaSniffer.match(url) ?: if (s.substring(i + 1) == "audio") "mp3" else "mp4"
-            main.post { if (media.none { it.url == url }) addMedia(MediaItem(url, type)) }
+            val kind = data?.optString("kind").orEmpty()
+            val detected = MediaSniffer.match(url, data?.optString("mime"))
+            if (data != null && kind.isBlank() && detected == null) return
+            val type = detected ?: if (kind == "subtitle") "vtt" else if (kind == "audio") "mp3" else "mp4"
+            val referrer = data?.optString("referrer").orEmpty()
+            val label = data?.optString("label")?.takeIf { it.isNotBlank() }
+            val headers = if (referrer.isNotBlank()) mapOf("Referer" to referrer) else emptyMap()
+            main.post {
+                if (media.none { it.url == url }) addMedia(MediaItem(url, type, headers, language = label))
+            }
         }
 
         /** Dipanggil JS saat video/audio mulai diputar: "url|jenis|waktuMulaiMuat". */
         @JavascriptInterface
         fun playing(s: String) {
+            val data = try { JSONObject(s) } catch (_: Exception) { null }
+            if (data != null) {
+                val url = data.optString("url")
+                val kind = data.optString("kind")
+                val start = data.optLong("start")
+                val referrer = data.optString("referrer")
+                main.post {
+                    if (url.startsWith("http") && referrer.isNotBlank()) {
+                        val existing = pending.firstOrNull { it.item.url == url }?.item
+                        promote(existing?.copy(headers = existing.headers + ("Referer" to referrer))
+                            ?: MediaItem(url, MediaSniffer.match(url) ?: if (kind == "audio") "mp3" else "mp4",
+                                mapOf("Referer" to referrer)))
+                    } else onPlaying(url, kind, start)
+                }
+                return
+            }
             val i2 = s.lastIndexOf('|')
             if (i2 < 1) return
             val i1 = s.lastIndexOf('|', i2 - 1)
@@ -235,7 +320,16 @@ class TabState(
         wv.addJavascriptInterface(Bridge(), "MG")
         // Harus jalan sebelum skrip YouTube; di WebView lama disuntik saat halaman mulai dimuat
         val earlyScript = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-        if (earlyScript) WebViewCompat.addDocumentStartJavaScript(wv, YOUTUBE_AD_JS, setOf("https://*.youtube.com"))
+        if (earlyScript) {
+            WebViewCompat.addDocumentStartJavaScript(wv, SNIFFER_JS, setOf("*"))
+            WebViewCompat.addDocumentStartJavaScript(wv, PLAY_JS, setOf("*"))
+            WebViewCompat.addDocumentStartJavaScript(
+                wv, YOUTUBE_AD_JS, setOf("https://youtube.com", "https://*.youtube.com")
+            )
+            WebViewCompat.addDocumentStartJavaScript(
+                wv, YOUTUBE_BACKGROUND_JS, setOf("https://youtube.com", "https://*.youtube.com")
+            )
+        }
 
         wv.webChromeClient = object : WebChromeClient() {
             override fun onShowCustomView(view: android.view.View, callback: CustomViewCallback) {
@@ -281,7 +375,11 @@ class TabState(
                 }
                 val url = u.toString()
                 MediaSniffer.match(url)?.let { type ->
-                    val item = MediaItem(url, type, request.requestHeaders)
+                    val headers = request.requestHeaders.toMutableMap()
+                    if (headers.keys.none { it.equals("Referer", true) } && address.isNotBlank()) {
+                        headers["Referer"] = address
+                    }
+                    val item = MediaItem(url, type, headers)
                     val ts = System.currentTimeMillis()
                     // Diketuk baru-baru ini = kemungkinan besar pengguna memutar video ini
                     val tapped = ts - lastTap < 6_000
@@ -290,6 +388,23 @@ class TabState(
                     }
                 }
                 return null
+            }
+
+            private var lastResourceInjection = 0L
+
+            override fun onLoadResource(view: WebView, url: String) {
+                val now = System.currentTimeMillis()
+                if (now - lastResourceInjection > 1_000) {
+                    lastResourceInjection = now
+                    view.evaluateJavascript(SNIFFER_JS + SCAN_JS + PLAY_JS, null)
+                }
+                MediaSniffer.match(url)?.let { type ->
+                    main.post {
+                        val item = MediaItem(url, type, mapOf("Referer" to (address.ifBlank { url })))
+                        if (!prefs.detectOnPlay || System.currentTimeMillis() - lastTap < 6_000) promote(item)
+                        else addPending(item, now)
+                    }
+                }
             }
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -332,8 +447,10 @@ class TabState(
                 if (errorShown) errorShown = false
                 else { loadFailed = false; clearMedia() }
                 view.evaluateJavascript(PLAY_JS, null)
+                view.evaluateJavascript(SNIFFER_JS + SCAN_JS, null)
                 if (prefs.adBlock) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
                 if (!earlyScript) view.evaluateJavascript(YOUTUBE_AD_JS, null)
+                if (!earlyScript) view.evaluateJavascript(YOUTUBE_BACKGROUND_JS, null)
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
@@ -349,6 +466,7 @@ class TabState(
                 applyDesktopViewport(view)
                 canGoBack = view.canGoBack()
                 view.evaluateJavascript(PLAY_JS, null)
+                view.evaluateJavascript(SNIFFER_JS + SCAN_JS, null)
                 if (prefs.adBlock) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
             }
         }
@@ -356,7 +474,8 @@ class TabState(
         // Unduhan file biasa yang dipicu situs
         wv.setDownloadListener { url, ua, cd, mime, _ ->
             val name = URLUtil.guessFileName(url, cd, mime)
-            download(MediaItem(url, "file", mapOf("User-Agent" to ua), name))
+            val ext = MediaSniffer.match(name) ?: MediaSniffer.match(url, mime)
+            download(MediaItem(url, ext ?: "file", mapOf("User-Agent" to ua), name))
         }
     }
 
@@ -479,7 +598,8 @@ class TabState(
         scope.launch {
             try {
                 if (item.type == "m3u8") variants[item.url] = HlsInfo.load(item.url, h)
-                else if (item.type != "mpd") {
+                else if (item.type == "mpd") dashVariants[item.url] = DashInfo.load(item.url, h)
+                else {
                     val len = MediaProbe.size(item.url, h)
                     if (len > 0) sizes[item.url] = len
                 }
@@ -489,7 +609,7 @@ class TabState(
     }
 
     fun clearMedia() {
-        media.clear(); variants.clear(); sizes.clear(); probed.clear()
+        media.clear(); variants.clear(); dashVariants.clear(); sizes.clear(); probed.clear()
         pending.clear(); pendingCount = 0
     }
 
@@ -542,6 +662,7 @@ class BrowserState(private val context: Context, val prefs: Prefs) {
     val desktop: Boolean get() = current.desktop
     val media get() = current.media
     val variants get() = current.variants
+    val dashVariants get() = current.dashVariants
     val sizes get() = current.sizes
     val probed get() = current.probed
 

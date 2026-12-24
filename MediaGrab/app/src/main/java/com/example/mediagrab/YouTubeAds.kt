@@ -3,7 +3,7 @@ package com.example.mediagrab
 /** Pembersih iklan YouTube: buang data iklan dari respons pemutar, lewati iklan yang lolos. */
 const val YOUTUBE_AD_JS = """
 (function(){
-  if(!/(^|\.)youtube\.com$/.test(location.hostname)) return;
+  if(!(location.hostname==='youtube.com'||location.hostname.endsWith('.youtube.com'))) return;
   if(window.__mgYt || !window.MG || !MG.adOn()) return; window.__mgYt=1;
   var keys=['adPlacements','adSlots','playerAds','adBreakHeartbeatParams'];
   function prune(o){
@@ -28,10 +28,10 @@ const val YOUTUBE_AD_JS = """
       fs.forEach(function(f){
         if(!f.url) return;
         var m=(f.mimeType||'').split(';')[0], isAudio=/^audio\//.test(m);
-        MG.youtube(JSON.stringify({url:f.url,mime:m,resolution:f.qualityLabel||'',audioUrl:(!isAudio&&audio)?audio.url:''}));
+        MG.youtube(JSON.stringify({url:f.url,mime:m,resolution:f.qualityLabel||'',audioUrl:(!isAudio&&audio)?audio.url:'',referer:location.href}));
       });
       (d&&d.formats||[]).forEach(function(f){
-        if(f.url) MG.youtube(JSON.stringify({url:f.url,mime:(f.mimeType||'').split(';')[0],resolution:f.qualityLabel||'',audioUrl:''}));
+        if(f.url) MG.youtube(JSON.stringify({url:f.url,mime:(f.mimeType||'').split(';')[0],resolution:f.qualityLabel||'',audioUrl:'',referer:location.href}));
       });
     } catch(e) {}
   }
@@ -61,7 +61,7 @@ const val YOUTUBE_AD_JS = """
 
 const val YOUTUBE_BACKGROUND_JS = """
 (function(){
-  if(!/(^|\\.)youtube\\.com$/.test(location.hostname)||!window.MG||!MG.backgroundOn()) return;
+  if(!(location.hostname==='youtube.com'||location.hostname.endsWith('.youtube.com'))||!window.MG||!MG.backgroundOn()) return;
   try {
     Object.defineProperty(document,'hidden',{configurable:true,get:function(){return false;}});
     Object.defineProperty(document,'visibilityState',{configurable:true,get:function(){return 'visible';}});

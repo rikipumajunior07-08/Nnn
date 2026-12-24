@@ -71,7 +71,10 @@ data class DownloadTask(
     val ended: Long = 0L,           // waktu selesai (ms)
     val size: Long = 0L,             // ukuran file akhir (byte)
     val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO,
-    val parts: Int = 0
+    val parts: Int = 0,
+    val dash: Boolean = false,
+    val dashVideoId: String? = null,
+    val dashAudioId: String? = null
 ) {
     val videoUrl: String? get() = url.takeIf { mediaKind == HlsMediaKind.VIDEO }
 }
@@ -127,6 +130,7 @@ object Downloader {
 
     fun enqueue(item: MediaItem, opts: DlOptions = DlOptions()) {
         val hls = item.type == "m3u8"
+        val dash = item.type == "mpd"
         val sourceUrl = if (hls) item.downloadVideoUrl else item.url
         var name = item.name ?: nameFromUrl(sourceUrl, item.type)
         if (hls) {
@@ -136,18 +140,19 @@ object Downloader {
                 HlsMediaKind.VIDEO -> if (item.audioUrl != null) "mp4" else "ts"
             }
             name = name.substringBeforeLast('.') + ".$extension"
+        } else if (dash) {
+            name = name.substringBeforeLast('.') + ".mp4"
         }
         val t = DownloadTask(
             ids.getAndIncrement(), sourceUrl, name, item.headers, hls, uniqueFile(name),
             audioUrl = item.audioUrl, wifiOnly = opts.wifiOnly,
             retries = if (opts.retry) 3 else 1, convert = opts.convert,
-            started = System.currentTimeMillis(), mediaKind = item.mediaKind
+            started = System.currentTimeMillis(), mediaKind = item.mediaKind, dash = dash,
+            dashVideoId = item.dashVideoId, dashAudioId = item.dashAudioId
         )
         tasks.update { it + t }
         persist()
         when {
-            item.type == "mpd" ->
-                change(t.id) { it.copy(state = DlState.FAILED, error = "DASH (.mpd) belum didukung") }
             opts.startNow -> start(t.id)
             else -> change(t.id) { it.copy(state = DlState.PAUSED) }
         }
@@ -168,13 +173,17 @@ object Downloader {
         val t = find(id) ?: return "Unduhan tidak ditemukan"
         if (t.state == DlState.RUNNING || t.state == DlState.QUEUED) return "Jeda unduhan dulu sebelum memperbarui link"
         if (t.state == DlState.DONE) return "Unduhan ini sudah selesai"
-        if ((item.type == "m3u8") != t.hls) return "Jenis berkas link baru berbeda (HLS dan biasa tidak bisa ditukar)"
+        if ((item.type == "m3u8") != t.hls || (item.type == "mpd") != t.dash) {
+            return "Jenis berkas link baru berbeda"
+        }
         change(id) {
             it.copy(
                 url = item.downloadVideoUrl,
                 headers = if (item.headers.isNotEmpty()) item.headers else it.headers,
                 audioUrl = if (it.hls) item.audioUrl else it.audioUrl,
                 mediaKind = if (it.hls) item.mediaKind else it.mediaKind,
+                dashVideoId = if (it.dash) item.dashVideoId else it.dashVideoId,
+                dashAudioId = if (it.dash) item.dashAudioId else it.dashAudioId,
                 error = null
             )
         }
@@ -310,7 +319,11 @@ object Downloader {
                 gate.withPermit {
                     change(id) { it.copy(state = DlState.RUNNING) }
                     val t = find(id) ?: return@withPermit
-                    if (t.hls) runHls(t) else runHttp(t)
+                    when {
+                        t.hls -> runHls(t)
+                        t.dash -> runDash(t)
+                        else -> runHttp(t)
+                    }
                     finish(id)
                 }
             } catch (e: CancellationException) {
@@ -736,6 +749,64 @@ object Downloader {
         return items to (mapUri != null)
     }
 
+    private suspend fun runDash(task: DownloadTask) {
+        val options = DashInfo.load(task.url, task.headers)
+        val selected = options.firstOrNull { it.video.id == task.dashVideoId }
+            ?: options.firstOrNull()
+            ?: throw IOException("Manifest DASH tidak memiliki varian video")
+        val audio = when (task.dashAudioId) {
+            "" -> null
+            null -> selected.audio
+            else -> options.asSequence().mapNotNull { it.audio }
+                .firstOrNull { it.id == task.dashAudioId }
+                ?: throw IOException("Trek audio DASH tidak ditemukan")
+        }
+        val videoTmp = File(dir, task.file.name + ".dash-video.tmp")
+        val audioTmp = File(dir, task.file.name + ".dash-audio.tmp")
+        val total = (selected.video.segments.size + (audio?.segments?.size ?: 0)).toLong()
+        val completed = AtomicLong(0L)
+
+        suspend fun downloadSegments(urls: List<String>, file: File) {
+            FileOutputStream(file).use { output ->
+                for (url in urls) {
+                    currentCoroutineContext().ensureActive()
+                    client.newCall(req(url, task.headers)).execute().use { response ->
+                        if (!response.isSuccessful) throw IOException("HTTP ${response.code} saat mengunduh segmen DASH")
+                        response.body?.byteStream()?.use { input -> input.copyTo(output) }
+                            ?: throw IOException("Segmen DASH kosong")
+                    }
+                    val done = completed.incrementAndGet()
+                    change(task.id) { it.copy(done = done, total = total, parts = done.toInt()) }
+                }
+            }
+        }
+
+        try {
+            if (audio == null) {
+                downloadSegments(selected.video.segments, videoTmp)
+                mux(videoTmp, null, task.file)
+            } else {
+                coroutineScope {
+                    val videoJob = async { downloadSegments(selected.video.segments, videoTmp) }
+                    val audioJob = async { downloadSegments(audio.segments, audioTmp) }
+                    videoJob.await()
+                    audioJob.await()
+                }
+                mux(videoTmp, audioTmp, task.file)
+                val verify = MediaExtractor()
+                try {
+                    verify.setDataSource(task.file.path)
+                    if (verify.trackCount < 2) throw IOException("Hasil DASH tidak memiliki trek audio dan video")
+                } finally {
+                    verify.release()
+                }
+            }
+        } finally {
+            videoTmp.delete()
+            audioTmp.delete()
+        }
+    }
+
     /**
      * HLS (.m3u8) tanpa enkripsi. Bila ada audio terpisah, video dan audio diunduh lalu digabung ke MP4;
      * bila tidak, segmen digabung jadi .ts (atau fMP4) dan opsional dikonversi ke MP4.
@@ -1024,6 +1095,9 @@ object Downloader {
                 put("retries", t.retries); put("convert", t.convert)
                 put("started", t.started); put("ended", t.ended); put("size", t.size)
                 put("parts", t.parts)
+                put("dash", t.dash)
+                put("dashVideoId", t.dashVideoId ?: JSONObject.NULL)
+                put("dashAudioId", t.dashAudioId ?: JSONObject.NULL)
             })
         }
         store.edit().putString("tasks", arr.toString()).apply()
@@ -1053,7 +1127,10 @@ object Downloader {
                     started = o.optLong("started", 0L),
                     ended = o.optLong("ended", 0L),
                     size = o.optLong("size", 0L),
-                    parts = o.optInt("parts", 0)
+                    parts = o.optInt("parts", 0),
+                    dash = o.optBoolean("dash", false),
+                    dashVideoId = if (o.has("dashVideoId") && !o.isNull("dashVideoId")) o.getString("dashVideoId") else null,
+                    dashAudioId = if (o.has("dashAudioId") && !o.isNull("dashAudioId")) o.getString("dashAudioId") else null
                 )
             }
             tasks.value = list
