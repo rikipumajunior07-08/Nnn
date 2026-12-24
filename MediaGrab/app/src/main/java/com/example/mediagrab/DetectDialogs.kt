@@ -199,6 +199,7 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
         0 -> filtered.sortedWith(
             compareByDescending<Candidate> { it.resolution?.substringAfter('x')?.toIntOrNull() ?: 0 }
                 .thenByDescending { it.resolution?.substringBefore('x')?.toIntOrNull() ?: 0 }
+                .thenBy { it.key.substringBefore('|').toIntOrNull() ?: Int.MAX_VALUE }
         )
         1 -> filtered.sortedByDescending { it.size }
         2 -> filtered.sortedByDescending { it.durationSec }

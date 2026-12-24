@@ -30,12 +30,24 @@ import org.json.JSONObject
 
 private const val SNIFFER_JS = """
 (function(){
-  if(window.__mgSniffer) return; window.__mgSniffer=1;
+  function isSearchPage(){
+    var h=location.hostname.toLowerCase(), p=location.pathname;
+    return ((h==='google.com'||h.endsWith('.google.com'))&&p==='/search')
+      ||((h==='bing.com'||h.endsWith('.bing.com'))&&p==='/search')
+      ||h==='duckduckgo.com'||h.endsWith('.duckduckgo.com');
+  }
+  if(window.__mgSniffer){
+    window.__mgSetSnifferEnabled(!isSearchPage());
+    return;
+  }
+  window.__mgSniffer=1;
+  window.__mgSnifferEnabled=!isSearchPage();
   function report(url,kind,mime,label){
-    if(!url||!/^https?:/i.test(url)||!window.MG) return;
+    if(!window.__mgSnifferEnabled||!url||!/^https?:/i.test(url)||!window.MG) return;
     MG.found(JSON.stringify({url:url,kind:kind||'',mime:mime||'',label:label||'',referrer:document.referrer||''}));
   }
   function scan(){
+    if(!window.__mgSnifferEnabled) return;
     document.querySelectorAll('video,audio,source,track').forEach(function(e){
       var u=e.currentSrc||e.src;
       if(!u) return;
@@ -48,6 +60,22 @@ private const val SNIFFER_JS = """
       report(e.content,'video','','');
     });
   }
+  window.__mgSetSnifferEnabled=function(enabled){
+    window.__mgSnifferEnabled=!!enabled&&!isSearchPage();
+    if(window.__mgSnifferEnabled) scan();
+  };
+  function watchMedia(e){
+    if(!e||e.__mgWatch) return; e.__mgWatch=1;
+    ['loadstart','loadedmetadata','playing','emptied'].forEach(function(n){
+      e.addEventListener(n,function(){
+        var u=e.currentSrc||e.src;
+        if(u) report(u,e.tagName==='AUDIO'?'audio':'video','');
+      },true);
+    });
+  }
+  document.querySelectorAll('video,audio').forEach(watchMedia);
+  document.addEventListener('loadstart',function(ev){watchMedia(ev.target);},true);
+  document.addEventListener('playing',function(ev){watchMedia(ev.target);},true);
   var fetch0=window.fetch;
   if(fetch0) window.fetch=function(){
     var input=arguments[0], requested=typeof input==='string'?input:(input&&input.url)||'';
@@ -66,7 +94,16 @@ private const val SNIFFER_JS = """
     return open0.apply(this,arguments);
   };
   scan();
-  new MutationObserver(scan).observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['src','href']});
+  new MutationObserver(function(records){
+    records.forEach(function(r){
+      if(r.type==='childList') r.addedNodes.forEach(function(n){
+        if(n.nodeType!==1) return;
+        if(n.matches&&n.matches('video,audio')) watchMedia(n);
+        if(n.querySelectorAll) n.querySelectorAll('video,audio').forEach(watchMedia);
+      });
+    });
+    scan();
+  }).observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['src','href']});
 })();
 """
 
@@ -74,7 +111,7 @@ private const val SNIFFER_JS = """
 private const val SCAN_JS = """
 (function(){
   function scan(){
-    if(window.__mgSniffer)return;
+    if(window.__mgSnifferEnabled===false)return;
     document.querySelectorAll('video,audio,source,track').forEach(function(e){
       var u=e.currentSrc||e.src;if(!u)return;
       var p=e.parentElement,a=e.tagName==='AUDIO'||(p&&p.tagName==='AUDIO');
@@ -118,6 +155,15 @@ private fun siteDomain(host: String?): String? {
     return labels.takeLast(if (suffix in compoundPublicSuffixes) 3 else 2).joinToString(".")
 }
 
+private fun isSearchPage(url: String): Boolean {
+    val uri = Uri.parse(url)
+    val host = uri.host?.lowercase() ?: return false
+    val path = uri.path ?: "/"
+    return ((host == "google.com" || host.endsWith(".google.com")) && path == "/search") ||
+        ((host == "bing.com" || host.endsWith(".bing.com")) && path == "/search") ||
+        host == "duckduckgo.com" || host.endsWith(".duckduckgo.com")
+}
+
 /** Satu tab browser: WebView sendiri, alamat, judul, dan media yang terdeteksi di halamannya. */
 class TabState(
     val id: Int, private val context: Context, val prefs: Prefs, startUrl: String,
@@ -144,6 +190,7 @@ class TabState(
     /** Tautan yang baru ditekan lama; layar peramban menampilkan pilihannya. */
     var longLink by mutableStateOf<String?>(null)
     @Volatile private var pageHost: String? = null
+    @Volatile private var searchPage = isSearchPage(startUrl)
     @Volatile private var navigationHost: String? = siteDomain(Uri.parse(startUrl).host)
     @Volatile private var lastTap = 0L
     private var downAt = 0L
@@ -157,6 +204,10 @@ class TabState(
     private var errorShown = false
     private var pendingUrl: String? = null     // tab hasil pemulihan yang baru dimuat saat dibuka
     private var mobileUa: String = ""
+    var verificationHost by mutableStateOf<String?>(null)
+        private set
+    val verificationMode: Boolean
+        get() = verificationHost != null && verificationHost == siteDomain(Uri.parse(address).host)
     val webView: WebView by lazy {
         WebView(context).also {
             created = true
@@ -195,6 +246,7 @@ class TabState(
 
         @JavascriptInterface
         fun found(s: String) {
+            if (searchPage) return
             val data = try { JSONObject(s) } catch (_: Exception) { null }
             val url = data?.optString("url") ?: s.substringBeforeLast('|', "")
             if (!url.startsWith("http")) return
@@ -213,6 +265,7 @@ class TabState(
         /** Dipanggil JS saat video/audio mulai diputar: "url|jenis|waktuMulaiMuat". */
         @JavascriptInterface
         fun playing(s: String) {
+            if (searchPage) return
             val data = try { JSONObject(s) } catch (_: Exception) { null }
             if (data != null) {
                 val url = data.optString("url")
@@ -250,7 +303,7 @@ class TabState(
     private fun promote(item: MediaItem) {
         pending.removeAll { it.item.url == item.url }
         pendingCount = pending.size
-        if (media.none { it.url == item.url }) addMedia(item)
+        addMedia(item)
     }
 
     /** Video diputar: tampilkan hanya media yang dimuat pemutar itu. */
@@ -346,7 +399,7 @@ class TabState(
             override fun onCreateWindow(
                 view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message
             ): Boolean {
-                if (prefs.adBlock) return false              // blokir semua pop-up saat AdBlock aktif
+                if (prefs.adBlock && !verificationMode) return false // blokir pop-up saat AdBlock aktif
                 val temp = WebView(context)
                 temp.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
@@ -370,10 +423,11 @@ class TabState(
                 view: WebView, request: WebResourceRequest
             ): WebResourceResponse? {
                 val u = request.url
-                if (prefs.adBlock && AdBlocker.shouldBlock(u.host, pageHost)) {
+                if (prefs.adBlock && !verificationMode && AdBlocker.shouldBlock(u.host, pageHost)) {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 val url = u.toString()
+                if (searchPage) return null
                 MediaSniffer.match(url)?.let { type ->
                     val headers = request.requestHeaders.toMutableMap()
                     if (headers.keys.none { it.equals("Referer", true) } && address.isNotBlank()) {
@@ -384,7 +438,8 @@ class TabState(
                     // Diketuk baru-baru ini = kemungkinan besar pengguna memutar video ini
                     val tapped = ts - lastTap < 6_000
                     main.post {
-                        if (!prefs.detectOnPlay || tapped) promote(item) else addPending(item, ts)
+                        if (media.any { it.url == url } || !prefs.detectOnPlay || tapped) promote(item)
+                        else addPending(item, ts)
                     }
                 }
                 return null
@@ -398,10 +453,12 @@ class TabState(
                     lastResourceInjection = now
                     view.evaluateJavascript(SNIFFER_JS + SCAN_JS + PLAY_JS, null)
                 }
+                if (searchPage) return
                 MediaSniffer.match(url)?.let { type ->
                     main.post {
                         val item = MediaItem(url, type, mapOf("Referer" to (address.ifBlank { url })))
-                        if (!prefs.detectOnPlay || System.currentTimeMillis() - lastTap < 6_000) promote(item)
+                        if (media.any { it.url == url } || !prefs.detectOnPlay ||
+                            System.currentTimeMillis() - lastTap < 6_000) promote(item)
                         else addPending(item, now)
                     }
                 }
@@ -413,12 +470,12 @@ class TabState(
                 val host = request.url.host
                 if (request.isForMainFrame && request.hasGesture()) {
                     navigationHost = siteDomain(host)
-                } else if (prefs.adBlock && request.isForMainFrame) {
+                } else if (prefs.adBlock && !verificationMode && request.isForMainFrame) {
                     val targetSite = siteDomain(host)
                     if (targetSite != null && navigationHost != null && targetSite != navigationHost) return true
                 }
                 // Pengalihan paksa ke domain luar dan domain iklan/popunder dibatalkan.
-                return prefs.adBlock && AdBlocker.shouldBlock(host, pageHost)
+                return prefs.adBlock && !verificationMode && AdBlocker.shouldBlock(host, pageHost)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -444,17 +501,27 @@ class TabState(
             override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                 address = url
                 pageHost = Uri.parse(url).host
+                searchPage = isSearchPage(url)
                 if (errorShown) errorShown = false
                 else { loadFailed = false; clearMedia() }
                 view.evaluateJavascript(PLAY_JS, null)
                 view.evaluateJavascript(SNIFFER_JS + SCAN_JS, null)
-                if (prefs.adBlock) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                if (prefs.adBlock && !verificationMode) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                else view.evaluateJavascript(AdBlocker.DISABLE_COSMETIC_JS, null)
+                view.evaluateJavascript("window.__mgSetSnifferEnabled(${!verificationMode && !searchPage})", null)
                 if (!earlyScript) view.evaluateJavascript(YOUTUBE_AD_JS, null)
                 if (!earlyScript) view.evaluateJavascript(YOUTUBE_BACKGROUND_JS, null)
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 address = url
+                val oldSearchPage = searchPage
+                pageHost = Uri.parse(url).host
+                searchPage = isSearchPage(url)
+                if (!oldSearchPage && searchPage) clearMedia()
+                view.evaluateJavascript("window.__mgSetSnifferEnabled(${!verificationMode && !searchPage})", null)
+                if (prefs.adBlock && !verificationMode) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                else view.evaluateJavascript(AdBlocker.DISABLE_COSMETIC_JS, null)
                 canGoBack = view.canGoBack()
                 // judul belum tentu milik alamat baru; diisi lewat onReceivedTitle / onPageFinished
                 if (!errorShown) History.add(url, "")
@@ -467,7 +534,9 @@ class TabState(
                 canGoBack = view.canGoBack()
                 view.evaluateJavascript(PLAY_JS, null)
                 view.evaluateJavascript(SNIFFER_JS + SCAN_JS, null)
-                if (prefs.adBlock) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                if (prefs.adBlock && !verificationMode) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+                else view.evaluateJavascript(AdBlocker.DISABLE_COSMETIC_JS, null)
+                view.evaluateJavascript("window.__mgSetSnifferEnabled(${!verificationMode && !searchPage})", null)
             }
         }
 
@@ -588,8 +657,25 @@ class TabState(
     }
 
     private fun addMedia(item: MediaItem) {
-        media.add(item)
-        probe(item)
+        val existing = media.firstOrNull { it.url == item.url }
+        media.removeAll { it.url == item.url }
+        media.add(0, if (existing == null) item else item.copy(
+            headers = existing.headers + item.headers,
+            name = item.name ?: existing.name,
+            resolution = item.resolution ?: existing.resolution,
+            language = item.language ?: existing.language
+        ))
+        if (existing == null) probe(item)
+    }
+
+    fun toggleVerificationMode() {
+        val host = siteDomain(Uri.parse(address).host) ?: return
+        val activate = !verificationMode
+        verificationHost = if (activate) host else null
+        val enabled = !activate
+        webView.evaluateJavascript("window.__mgSetSnifferEnabled($enabled)", null)
+        if (prefs.adBlock && enabled) webView.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
+        else webView.evaluateJavascript(AdBlocker.DISABLE_COSMETIC_JS, null)
     }
 
     /** Periksa media di latar belakang: varian kualitas HLS atau ukuran file. */

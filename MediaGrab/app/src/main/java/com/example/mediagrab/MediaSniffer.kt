@@ -48,8 +48,14 @@ object MediaSniffer {
     )
 
     /** Mengembalikan ekstensi media (huruf kecil) bila URL tampak seperti media. */
-    fun match(url: String): String? =
-        regex.find(url)?.groupValues?.get(1)?.lowercase()
+    fun match(url: String): String? {
+        val uri = android.net.Uri.parse(url)
+        val host = uri.host?.lowercase()
+        if ((host == "drive.google.com" &&
+                (uri.path?.startsWith("/file/d/") == true || uri.path == "/uc")) ||
+            (host == "drive.usercontent.google.com" && uri.path == "/download")) return "file"
+        return regex.find(url)?.groupValues?.get(1)?.lowercase()
+    }
 
     fun match(url: String, contentType: String?): String? =
         match(url) ?: contentType?.substringBefore(';')?.trim()?.lowercase()?.let(mimeTypes::get)
