@@ -42,8 +42,8 @@ import java.io.RandomAccessFile
 import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.atomic.AtomicLong
 
 enum class DlState { QUEUED, RUNNING, PAUSED, DONE, FAILED }
 
@@ -66,8 +66,11 @@ data class DownloadTask(
     val convert: Boolean = true,    // HLS .ts -> .mp4 setelah selesai
     val started: Long = 0L,         // waktu dibuat (ms)
     val ended: Long = 0L,           // waktu selesai (ms)
-    val size: Long = 0L             // ukuran file akhir (byte)
-)
+    val size: Long = 0L,             // ukuran file akhir (byte)
+    val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO
+) {
+    val videoUrl: String? get() = url.takeIf { mediaKind == HlsMediaKind.VIDEO }
+}
 
 /** Opsi dari dialog "Unduh berkas". */
 data class DlOptions(
@@ -86,6 +89,8 @@ fun mimeOf(name: String): String = when (name.substringAfterLast('.').lowercase(
     "m4a" -> "audio/mp4"
     "aac" -> "audio/aac"
     "ogg" -> "audio/ogg"
+    "vtt" -> "text/vtt"
+    "srt" -> "application/x-subrip"
     else -> "application/octet-stream"
 }
 
@@ -118,13 +123,21 @@ object Downloader {
 
     fun enqueue(item: MediaItem, opts: DlOptions = DlOptions()) {
         val hls = item.type == "m3u8"
-        var name = item.name ?: nameFromUrl(item.url, item.type)
-        if (hls) name = name.substringBeforeLast('.') + (if (item.audioUrl != null) ".mp4" else ".ts")
+        val sourceUrl = if (hls) item.downloadVideoUrl else item.url
+        var name = item.name ?: nameFromUrl(sourceUrl, item.type)
+        if (hls) {
+            val extension = when (item.mediaKind) {
+                HlsMediaKind.AUDIO -> "m4a"
+                HlsMediaKind.SUBTITLE -> "vtt"
+                HlsMediaKind.VIDEO -> if (item.audioUrl != null) "mp4" else "ts"
+            }
+            name = name.substringBeforeLast('.') + ".$extension"
+        }
         val t = DownloadTask(
-            ids.getAndIncrement(), item.url, name, item.headers, hls, uniqueFile(name),
+            ids.getAndIncrement(), sourceUrl, name, item.headers, hls, uniqueFile(name),
             audioUrl = item.audioUrl, wifiOnly = opts.wifiOnly,
             retries = if (opts.retry) 3 else 1, convert = opts.convert,
-            started = System.currentTimeMillis()
+            started = System.currentTimeMillis(), mediaKind = item.mediaKind
         )
         tasks.update { it + t }
         persist()
@@ -154,9 +167,10 @@ object Downloader {
         if ((item.type == "m3u8") != t.hls) return "Jenis berkas link baru berbeda (HLS dan biasa tidak bisa ditukar)"
         change(id) {
             it.copy(
-                url = item.url,
+                url = item.downloadVideoUrl,
                 headers = if (item.headers.isNotEmpty()) item.headers else it.headers,
-                audioUrl = if (it.hls) (item.audioUrl ?: it.audioUrl) else it.audioUrl,
+                audioUrl = if (it.hls) item.audioUrl else it.audioUrl,
+                mediaKind = if (it.hls) item.mediaKind else it.mediaKind,
                 error = null
             )
         }
@@ -173,10 +187,12 @@ object Downloader {
         if (t != null) {
             File(dir, t.file.name + ".v.tmp").delete()
             File(dir, t.file.name + ".a.tmp").delete()
+            File(dir, t.file.name + ".sub.tmp").delete()
             File(dir, t.file.name + ".parts").delete()
             File(dir, t.file.name + ".seg").delete()
             File(dir, t.file.name + ".v.tmp.seg").delete()
             File(dir, t.file.name + ".a.tmp.seg").delete()
+            File(dir, t.file.name + ".sub.tmp.seg").delete()
         }
         tasks.update { l -> l.filter { it.id != id } }
         persist()
@@ -562,7 +578,7 @@ object Downloader {
         } else emptyList()
 
         val total = (vItems.size + aItems.size).toLong()
-        var count = 0L
+        val count = AtomicLong(0L)
         suspend fun grab(list: List<String>, f: File) {
             // Posisi terakhir disimpan di file samping (<nama>.seg: jumlah segmen + panjang file) agar bisa dilanjutkan.
             val side = File(dir, f.name + ".seg")
@@ -578,7 +594,8 @@ object Downloader {
                     }
                 } catch (_: Exception) { skip = 0 }
             }
-            count += skip
+            count.addAndGet(skip.toLong())
+            if (skip > 0) change(t0.id) { it.copy(done = count.get(), total = total) }
             coroutineScope {
                 val window = ArrayDeque<Deferred<ByteArray>>()
                 var next = skip
@@ -597,9 +614,8 @@ object Downloader {
                             currentCoroutineContext().ensureActive()
                             out.write(window.removeFirst().await())
                             written++
-                            count++
-                            val c = count
-                            change(t0.id) { it.copy(done = c, total = total) }
+                            val c = count.incrementAndGet()
+                            change(t0.id) { it.copy(done = maxOf(it.done, c), total = total) }
                             val now = System.nanoTime()
                             if (now - lastSave > 1_000_000_000L) { save(); lastSave = now }
                         }
@@ -610,11 +626,42 @@ object Downloader {
             }
         }
 
+        if (t0.mediaKind == HlsMediaKind.SUBTITLE) {
+            val subtitleTmp = File(dir, t.file.name + ".sub.tmp")
+            grab(vItems, subtitleTmp)
+            val text = subtitleTmp.readText()
+                .replace(Regex("(?m)^WEBVTT[^\\n]*\\n"), "")
+                .replace(Regex("(?m)^X-TIMESTAMP-MAP=.*\\n"), "")
+                .trim()
+            t.file.writeText("WEBVTT\n\n$text\n")
+            subtitleTmp.delete()
+            File(dir, subtitleTmp.name + ".seg").delete()
+            return
+        }
+
+        if (t0.mediaKind == HlsMediaKind.AUDIO) {
+            val audioTmp = File(dir, t.file.name + ".a.tmp")
+            grab(vItems, audioTmp)
+            try {
+                mux(null, audioTmp, t.file)
+            } catch (e: Exception) {
+                t.file.delete()
+                throw IOException("Gagal menggabung trek audio")
+            }
+            audioTmp.delete()
+            File(dir, audioTmp.name + ".seg").delete()
+            return
+        }
+
         if (aItems.isNotEmpty()) {
             val vTmp = File(dir, t.file.name + ".v.tmp")
             val aTmp = File(dir, t.file.name + ".a.tmp")
-            grab(vItems, vTmp)
-            grab(aItems, aTmp)
+            coroutineScope {
+                val videoDownload = async { grab(vItems, vTmp) }
+                val audioDownload = async { grab(aItems, aTmp) }
+                videoDownload.await()
+                audioDownload.await()
+            }
             try {
                 mux(vTmp, aTmp, t.file)
             } catch (e: Exception) {
@@ -648,14 +695,18 @@ object Downloader {
     }
 
     /** Gabung trek video dari [video] dan audio dari [audio] (atau semua trek [video] bila audio null) ke MP4. */
-    private fun mux(video: File, audio: File?, out: File) {
+    private fun mux(video: File?, audio: File?, out: File) {
         val exs = ArrayList<MediaExtractor>()
         val maps = ArrayList<IntArray>()
         val muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var started = false
         try {
-            val inputs = if (audio == null) listOf(Triple(video, true, true))
-            else listOf(Triple(video, true, false), Triple(audio, false, true))
+            val inputs = when {
+                video != null && audio != null -> listOf(Triple(video, true, false), Triple(audio, false, true))
+                video != null -> listOf(Triple(video, true, true))
+                audio != null -> listOf(Triple(audio, false, true))
+                else -> throw IOException("Tidak ada trek untuk digabung")
+            }
             var tracks = 0
             for ((file, wantV, wantA) in inputs) {
                 val ex = MediaExtractor()
@@ -679,16 +730,11 @@ object Downloader {
                 maps.add(map)
             }
             if (tracks == 0) throw IOException("Tidak ada trek yang dapat digabung")
-            if (audio != null && tracks < 2) throw IOException("Trek video/audio tidak lengkap")
+            if (video != null && audio != null && tracks < 2) throw IOException("Trek video/audio tidak lengkap")
             muxer.start()
             started = true
 
-            var base = Long.MAX_VALUE
-            for (ex in exs) {
-                val st = ex.sampleTime
-                if (st >= 0 && st < base) base = st
-            }
-            if (base == Long.MAX_VALUE) base = 0L
+            val bases = exs.map { it.sampleTime.takeIf { time -> time >= 0 } ?: 0L }
 
             val buf = ByteBuffer.allocate(8 shl 20)
             val info = MediaCodec.BufferInfo()
@@ -697,7 +743,8 @@ object Downloader {
                 var bestT = Long.MAX_VALUE
                 for (i in exs.indices) {
                     val st = exs[i].sampleTime
-                    if (st >= 0 && st < bestT) { bestT = st; best = i }
+                    val normalized = if (st >= 0) (st - bases[i]).coerceAtLeast(0L) else Long.MAX_VALUE
+                    if (normalized < bestT) { bestT = normalized; best = i }
                 }
                 if (best < 0) break
                 val ex = exs[best]
@@ -706,7 +753,7 @@ object Downloader {
                     buf.clear()
                     val n = ex.readSampleData(buf, 0)
                     if (n >= 0) {
-                        info.set(0, n, (bestT - base).coerceAtLeast(0L), ex.sampleFlags)
+                        info.set(0, n, bestT, ex.sampleFlags)
                         muxer.writeSampleData(dst, buf, info)
                     }
                 }
@@ -767,6 +814,7 @@ object Downloader {
                 put("state", t.state.name); put("done", t.done); put("total", t.total)
                 put("error", t.error ?: ""); put("pub", t.publicUri ?: "")
                 put("audio", t.audioUrl ?: ""); put("wifi", t.wifiOnly)
+                put("mediaKind", t.mediaKind.name)
                 put("retries", t.retries); put("convert", t.convert)
                 put("started", t.started); put("ended", t.ended); put("size", t.size)
             })
@@ -790,6 +838,8 @@ object Downloader {
                     error = o.optString("error").ifEmpty { null },
                     publicUri = o.optString("pub").ifEmpty { null },
                     audioUrl = o.optString("audio").ifEmpty { null },
+                    mediaKind = runCatching { HlsMediaKind.valueOf(o.optString("mediaKind", "VIDEO")) }
+                        .getOrDefault(HlsMediaKind.VIDEO),
                     wifiOnly = o.optBoolean("wifi", false),
                     retries = o.optInt("retries", 3),
                     convert = o.optBoolean("convert", true),

@@ -72,11 +72,17 @@ fun fmtDur(sec: Double): String {
 }
 
 internal val audioTypes = setOf("mp3", "m4a", "aac", "ogg")
+private val subtitleTypes = setOf("vtt", "srt")
 
 internal fun buildCandidates(state: BrowserState): List<Candidate> {
     val out = mutableListOf<Candidate>()
     var n = 0
     for (m in state.visibleMedia()) {
+        val extension = m.type.lowercase()
+        val isSubtitle = extension in subtitleTypes
+        val fileSize = state.sizes[m.url] ?: 0L
+        val fileName = (m.name ?: Uri.parse(m.url).lastPathSegment).orEmpty()
+        if (!isSubtitle && (fileName.equals("init.mp4", true) || (fileSize in 1 until 5_000))) continue
         if (m.type == "m3u8") {
             val opts = state.variants[m.url]
             if (opts == null) {
@@ -86,16 +92,26 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
                 for (o in opts) {
                     out.add(Candidate(
                         "${n++}|${o.url}|${o.audioUrl ?: ""}",
-                        m.copy(url = o.url, audioUrl = o.audioUrl),
-                        "HLS",
+                        m.copy(
+                            url = o.url,
+                            audioUrl = o.audioUrl,
+                            mediaKind = o.mediaKind,
+                            videoUrl = o.videoUrl
+                        ),
+                        when (o.mediaKind) {
+                            HlsMediaKind.VIDEO -> "HLS"
+                            HlsMediaKind.AUDIO -> "AUDIO"
+                            HlsMediaKind.SUBTITLE -> "SUBTITLE"
+                        },
                         if (o.width > 0) "${o.width}x${o.height}" else null,
                         o.hasAudio, o.lang, o.estBytes, o.segments, o.durationSec
                     ))
                 }
             }
         } else {
-            out.add(Candidate("${n++}|${m.url}", m, m.type.uppercase(), null, null, null,
-                state.sizes[m.url] ?: 0L, 0, 0.0))
+            out.add(Candidate(
+                "${n++}|${m.url}", m, m.type.uppercase(), null, null, null, fileSize, 0, 0.0
+            ))
         }
     }
     return out
@@ -112,6 +128,8 @@ internal fun baseName(title: String?, url: String): String =
 
 internal fun extOf(item: MediaItem, convert: Boolean): String = when {
     item.type != "m3u8" -> item.type
+    item.mediaKind == HlsMediaKind.AUDIO -> "m4a"
+    item.mediaKind == HlsMediaKind.SUBTITLE -> "vtt"
     item.audioUrl != null || convert -> "mp4"
     else -> "ts"
 }
@@ -135,7 +153,8 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
     var pick by remember { mutableStateOf<Candidate?>(null) }
     var refreshMsg by remember { mutableStateOf<String?>(null) }
     var filter by remember { mutableIntStateOf(0) }   // 0 semua, 1 video, 2 audio
-    var sort by remember { mutableIntStateOf(0) }     // 0 urutan temuan, 1 terbesar, 2 terkecil
+    var sort by remember { mutableIntStateOf(0) }     // resolusi, ukuran, durasi, nama
+    var sortMenu by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
     val target by Downloader.refreshTarget.collectAsState()
     val tg = target
@@ -143,11 +162,21 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
     val all = buildCandidates(state)
     val filtered = all.filter {
         val audio = it.kind.lowercase() in audioTypes
-        filter == 0 || (filter == 2) == audio
+        val subtitle = it.kind.equals("SUBTITLE", true) || it.item.type.lowercase() in subtitleTypes
+        filter == 0 || when (filter) {
+            1 -> !audio && !subtitle
+            2 -> audio
+            else -> subtitle
+        }
     }
     val list = when (sort) {
+        0 -> filtered.sortedWith(
+            compareByDescending<Candidate> { it.resolution?.substringAfter('x')?.toIntOrNull() ?: 0 }
+                .thenByDescending { it.resolution?.substringBefore('x')?.toIntOrNull() ?: 0 }
+        )
         1 -> filtered.sortedByDescending { it.size }
-        2 -> filtered.sortedBy { it.size }
+        2 -> filtered.sortedByDescending { it.durationSec }
+        3 -> filtered.sortedBy { baseName(state.webView.title, it.item.url).lowercase() }
         else -> filtered
     }
     val line = MaterialTheme.colorScheme.outline
@@ -169,7 +198,7 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
                         Box {
                             FlatIcon(Icons.Outlined.FilterAlt, "Saring", MaterialTheme.colorScheme.primary) { filterMenu = true }
                             DropdownMenu(filterMenu, { filterMenu = false }) {
-                                listOf("Semua", "Video", "Audio").forEachIndexed { i, t ->
+                                listOf("Semua", "Video", "Audio", "Subtitle").forEachIndexed { i, t ->
                                     DropdownMenuItem(
                                         text = { Text(if (i == filter) "✓ $t" else t) },
                                         onClick = { filter = i; filterMenu = false }
@@ -220,9 +249,19 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     if (tg != null) FooterButton("BATAL PERBARUI") { Downloader.refreshTarget.value = null; refreshMsg = null }
-                    else FooterButton("BERSIHKAN SEMUA") { state.clearMedia(); onClose() }
-                    FooterButton("SORTIR") { sort = (sort + 1) % 3 }
-                    FooterButton("TUTUP", onClick = onClose)
+                    else FooterButton("CLEAR ALL") { state.clearMedia(); onClose() }
+                    Box {
+                        FooterButton("SORT") { sortMenu = true }
+                        DropdownMenu(sortMenu, { sortMenu = false }) {
+                            listOf("Resolution", "Size", "Duration", "Name").forEachIndexed { index, label ->
+                                DropdownMenuItem(
+                                    text = { Text(if (sort == index) "✓ $label" else label) },
+                                    onClick = { sort = index; sortMenu = false }
+                                )
+                            }
+                        }
+                    }
+                    FooterButton("CLOSE", onClick = onClose)
                 }
             }
         }
@@ -239,32 +278,44 @@ private fun CandidateRow(state: BrowserState, c: Candidate, onClick: () -> Unit)
     val clip = LocalClipboardManager.current
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
     val audio = c.kind.lowercase() in audioTypes
+    val subtitle = c.kind.equals("SUBTITLE", true) || c.item.type.lowercase() in subtitleTypes
     val name = "${baseName(state.webView.title, c.item.url)}.${extOf(c.item, state.prefs.convertMp4)}"
 
     Row(
         Modifier.fillMaxWidth().clickable(enabled = !c.loading, onClick = onClick)
             .padding(start = 18.dp, end = 4.dp, top = 12.dp, bottom = 12.dp)
     ) {
-        Column(Modifier.width(96.dp)) {
+        Column(Modifier.width(88.dp)) {
             Icon(
-                if (audio) Icons.Outlined.MusicNote else Icons.Outlined.Theaters,
+                when {
+                    audio -> Icons.Outlined.MusicNote
+                    subtitle -> Icons.Outlined.Subtitles
+                    else -> Icons.Outlined.Theaters
+                },
                 null, tint = dim, modifier = Modifier.size(30.dp)
             )
-            Text(c.kind, color = if (c.kind == "HLS") Orange else MaterialTheme.colorScheme.primary,
-                fontSize = 13.sp, fontWeight = FontWeight.Bold)
-            if (c.size > 0) Text("~${fmtSize(c.size)}", fontSize = 12.sp, color = dim)
-            if (c.segments > 0) Text("${c.segments} bagian", fontSize = 12.sp, color = dim)
+            if (c.item.audioUrl != null) BadgeText("Experimental", Orange)
+            else if (c.hasAudio == false) BadgeText("No audio", MaterialTheme.colorScheme.error)
+            if (c.size > 0) Text("~${fmtSize(c.size)}", fontSize = 11.sp, color = dim)
+            if (c.segments > 0) Text("${c.segments} parts", fontSize = 11.sp, color = dim)
         }
         Column(Modifier.weight(1f)) {
-            Text(c.item.url, fontSize = 12.sp, color = dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(name, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(
+                c.item.name ?: name, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                maxLines = 2, overflow = TextOverflow.Ellipsis
+            )
             if (c.loading) Text("Memeriksa kualitas…", fontSize = 13.sp, color = dim)
-            c.lang?.let { Text("Bahasa: $it", fontSize = 13.sp) }
-            c.resolution?.let { Text("Ukuran: $it", fontSize = 13.sp) }
-            if (audio) Text("Suara saja", fontSize = 13.sp)
-            if (c.hasAudio == false) Text("Tidak ada suara", fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
-            if (c.hasAudio == true && c.item.audioUrl != null) Text("Video + audio", fontSize = 13.sp)
-            if (c.durationSec > 0) Text("Durasi: ${fmtDur(c.durationSec)}", fontSize = 13.sp)
+            if ((audio || subtitle) && c.lang != null) Text("Language: ${if (c.lang == "original") "(original)" else c.lang}", fontSize = 12.sp)
+            c.resolution?.let { Text("Resolution: $it", fontSize = 12.sp) }
+            if (c.durationSec > 0) Text("Duration: ${fmtDur(c.durationSec)}", fontSize = 12.sp)
+        }
+
+        @Composable
+        private fun BadgeText(text: String, color: Color) {
+            Text(
+                text, color = color, fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1,
+                modifier = Modifier.padding(top = 2.dp)
+            )
         }
         Box {
             FlatIcon(Icons.Default.MoreVert, "Lainnya") { menu = true }
@@ -349,7 +400,12 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
 
     fun go(startNow: Boolean) {
         val full = "${name.trim().ifEmpty { "media" }}.$ext"
-        val item = c.item.copy(url = url.trim().ifEmpty { c.item.url }, name = full)
+        val finalUrl = url.trim().ifEmpty { c.item.url }
+        val item = c.item.copy(
+            url = finalUrl,
+            videoUrl = if (isHls && c.item.mediaKind == HlsMediaKind.VIDEO) finalUrl else null,
+            name = full
+        )
         state.download(item, DlOptions(wifiOnly, retry, convert, startNow))
         onDone()
     }
@@ -458,7 +514,9 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
                     }
                     CheckRow("Hanya Wi-Fi", wifiOnly) { wifiOnly = it }
                     CheckRow("Coba lagi otomatis", retry) { retry = it }
-                    if (isHls) CheckRow("Konversi ke MP4", convert || merged, enabled = !merged) { convert = it }
+                    if (isHls && c.item.mediaKind == HlsMediaKind.VIDEO) {
+                        CheckRow("Konversi ke MP4", convert || merged, enabled = !merged) { convert = it }
+                    }
 
                     if (isHls && c.hasAudio == false) Text("Catatan: pilihan ini hanya video, tanpa suara.",
                         fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
