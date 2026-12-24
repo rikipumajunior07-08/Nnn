@@ -72,7 +72,7 @@ fun fmtDur(sec: Double): String {
 }
 
 internal val audioTypes = setOf("mp3", "m4a", "aac", "ogg")
-private val subtitleTypes = setOf("vtt", "srt")
+private val subtitleTypes = setOf("vtt", "srt", "ass")
 
 internal fun buildCandidates(state: BrowserState): List<Candidate> {
     val out = mutableListOf<Candidate>()
@@ -108,9 +108,31 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
                     ))
                 }
             }
+        } else if (m.type == "mpd") {
+            val options = state.dashVariants[m.url]
+            if (options == null) {
+                out.add(Candidate("${n++}|${m.url}", m, "DASH", null, null, null, 0L, 0, 0.0,
+                    loading = state.probed[m.url] != true))
+            } else {
+                options.forEach { option ->
+                    val item = m.copy(
+                        dashVideoId = option.video.id,
+                        dashAudioId = option.audio?.id ?: "",
+                        resolution = if (option.video.width > 0 && option.video.height > 0)
+                            "${option.video.width}x${option.video.height}" else null,
+                        language = option.audio?.language ?: option.video.language
+                    )
+                    out.add(Candidate(
+                        "${n++}|${item.url}|${item.dashVideoId}|${item.dashAudioId}",
+                        item, "DASH", item.resolution, option.audio != null, item.language,
+                        0L, option.video.segments.size + (option.audio?.segments?.size ?: 0),
+                        option.durationSec
+                    ))
+                }
+            }
         } else {
             out.add(Candidate(
-                "${n++}|${m.url}", m, m.type.uppercase(), m.resolution, null, null, fileSize, 0, 0.0
+                "${n++}|${m.url}", m, m.type.uppercase(), m.resolution, null, m.language, fileSize, 0, 0.0
             ))
         }
     }
@@ -128,6 +150,7 @@ internal fun baseName(title: String?, url: String): String =
         ?: sanitize(Uri.parse(url).lastPathSegment?.substringBeforeLast('.') ?: "media").ifEmpty { "media" }
 
 internal fun extOf(item: MediaItem, convert: Boolean): String = when {
+    item.type == "mpd" -> "mp4"
     item.type != "m3u8" -> item.type
     item.mediaKind == HlsMediaKind.AUDIO -> "m4a"
     item.mediaKind == HlsMediaKind.SUBTITLE -> "vtt"
@@ -394,6 +417,7 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
     val isHls = c.item.type == "m3u8"
+    val isDash = c.item.type == "mpd"
     val merged = c.item.audioUrl != null
 
     var url by remember { mutableStateOf(c.item.url) }
@@ -410,8 +434,8 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
     val ext = extOf(c.item, convert)
 
     // HLS dilanjutkan per segmen; berkas HTTP bergantung pada dukungan Range di server.
-    val resume by produceState<Boolean?>(if (isHls) true else null, url) {
-        if (!isHls) value = canResume(url, state.current.buildHeaders(c.item.copy(url = url)))
+    val resume by produceState<Boolean?>(if (isHls || isDash) true else null, url) {
+        if (!isHls && !isDash) value = canResume(url, state.current.buildHeaders(c.item.copy(url = url)))
     }
 
     val sf = remember { runCatching { StatFs(Downloader.dir.path) }.getOrNull() }
