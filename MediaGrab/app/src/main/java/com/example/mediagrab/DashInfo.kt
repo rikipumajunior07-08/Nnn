@@ -113,9 +113,9 @@ object DashInfo {
                 if (timelineSegments.isNotEmpty()) {
                     var currentTime = 0L
                     timelineSegments.forEach { segment ->
-                        val d = segment.attrs["d"]?.toLongOrNull() ?: return@forEachIndexed
+                        val d = segment.attrs["d"]?.toLongOrNull() ?: return@forEach
                         currentTime = segment.attrs["t"]?.toLongOrNull() ?: currentTime
-                        if (d <= 0) return@forEachIndexed
+                        if (d <= 0) return@forEach
                         val repeatCount = segment.attrs["r"]?.toIntOrNull() ?: 0
                         val count = if (repeatCount >= 0) (repeatCount + 1).coerceAtMost(10_000)
                             else (((duration * scale - currentTime) / d).toInt().coerceIn(1, 10_000))
