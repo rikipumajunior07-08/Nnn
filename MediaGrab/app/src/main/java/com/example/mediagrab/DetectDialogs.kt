@@ -110,7 +110,7 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
             }
         } else {
             out.add(Candidate(
-                "${n++}|${m.url}", m, m.type.uppercase(), null, null, null, fileSize, 0, 0.0
+                "${n++}|${m.url}", m, m.type.uppercase(), m.resolution, null, null, fileSize, 0, 0.0
             ))
         }
     }
@@ -120,7 +120,8 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
 private val Orange = Color(0xFFE8A23D)
 
 private fun sanitize(s: String): String =
-    s.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
+    s.replace(Regex("(?i)\\.(mp4|m4v|webm|mkv|mov|avi|mp3|m4a|aac|ogg|ts)(?=\\s|$)"), "")
+        .replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().take(120)
 
 internal fun baseName(title: String?, url: String): String =
     title?.takeIf { it.isNotBlank() }?.let { sanitize(it) }
@@ -156,6 +157,8 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
     var sort by remember { mutableIntStateOf(0) }     // resolusi, ukuran, durasi, nama
     var sortMenu by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
+    var multiSelect by remember { mutableStateOf(false) }
+    var selectedKeys by remember { mutableStateOf(setOf<String>()) }
     val target by Downloader.refreshTarget.collectAsState()
     val tg = target
     val tgName = tg?.let { id -> Downloader.tasks.value.firstOrNull { it.id == id }?.name }
@@ -232,8 +235,11 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
                         }
                     }
                     items(list.size, key = { list[it].key }) { i ->
-                        CandidateRow(state, list[i]) {
-                            if (tg != null) {
+                        CandidateRow(state, list[i], multiSelect, list[i].key in selectedKeys) {
+                            if (multiSelect && tg == null) {
+                                selectedKeys = if (list[i].key in selectedKeys) selectedKeys - list[i].key
+                                    else selectedKeys + list[i].key
+                            } else if (tg != null) {
                                 val e = state.refresh(tg, list[i].item)
                                 refreshMsg = e
                                 if (e == null) onClose()
@@ -249,7 +255,19 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     if (tg != null) FooterButton("BATAL PERBARUI") { Downloader.refreshTarget.value = null; refreshMsg = null }
-                    else FooterButton("CLEAR ALL") { state.clearMedia(); onClose() }
+                    else FooterButton("RESET") { state.clearMedia(); selectedKeys = emptySet() }
+                    if (tg == null) FooterButton(if (multiSelect) "BATAL PILIH" else "MULTI-SELECT") {
+                        multiSelect = !multiSelect
+                        selectedKeys = emptySet()
+                    }
+                    if (multiSelect && selectedKeys.isNotEmpty()) FooterButton("UNDUH ${selectedKeys.size}") {
+                        list.filter { it.key in selectedKeys }.forEach { candidate ->
+                            val name = "${baseName(state.webView.title, candidate.item.url)}.${extOf(candidate.item, state.prefs.convertMp4)}"
+                            state.download(candidate.item.copy(name = name))
+                        }
+                        selectedKeys = emptySet()
+                        onClose()
+                    }
                     Box {
                         FooterButton("SORT") { sortMenu = true }
                         DropdownMenu(sortMenu, { sortMenu = false }) {
@@ -273,7 +291,13 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
 }
 
 @Composable
-private fun CandidateRow(state: BrowserState, c: Candidate, onClick: () -> Unit) {
+private fun CandidateRow(
+    state: BrowserState,
+    c: Candidate,
+    multiSelect: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
     var menu by remember { mutableStateOf(false) }
     val clip = LocalClipboardManager.current
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
@@ -285,6 +309,9 @@ private fun CandidateRow(state: BrowserState, c: Candidate, onClick: () -> Unit)
         Modifier.fillMaxWidth().clickable(enabled = !c.loading, onClick = onClick)
             .padding(start = 18.dp, end = 4.dp, top = 12.dp, bottom = 12.dp)
     ) {
+        if (multiSelect) {
+            Checkbox(checked = selected, onCheckedChange = { onClick() })
+        }
         Column(Modifier.width(88.dp)) {
             Icon(
                 when {
@@ -428,9 +455,12 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
                     Box {
                         FlatIcon(Icons.Outlined.Dns, "Jumlah koneksi", dim) { connMenu = true }
                         DropdownMenu(connMenu, { connMenu = false }) {
-                            listOf(1, 4, 8, 16).forEach { n ->
+                            listOf(0, 1, 2, 4, 8, 12, 16).forEach { n ->
                                 DropdownMenuItem(
-                                    text = { Text(if (n == prefs.connections) "✓ $n koneksi" else "$n koneksi") },
+                                    text = {
+                                        val label = if (n == 0) "Auto" else "$n koneksi"
+                                        Text(if (n == prefs.connections) "✓ $label" else label)
+                                    },
                                     onClick = { prefs.changeConnections(n); connMenu = false }
                                 )
                             }

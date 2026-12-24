@@ -7,7 +7,8 @@ data class MediaItem(
     val name: String? = null,
     val audioUrl: String? = null,   // playlist audio terpisah (HLS) untuk digabung
     val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO,
-    val videoUrl: String? = null
+    val videoUrl: String? = null,
+    val resolution: String? = null
 ) {
     val downloadVideoUrl: String get() = videoUrl ?: url
 }

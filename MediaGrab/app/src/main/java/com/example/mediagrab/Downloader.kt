@@ -9,6 +9,7 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.media.RingtoneManager
 import android.os.Build
@@ -407,6 +408,26 @@ object Downloader {
 
     /** HTTP download; only use isolated byte ranges after verifying a real 206 response. */
     private suspend fun runHttp(t: DownloadTask) {
+        if (!t.audioUrl.isNullOrBlank()) {
+            val videoTmp = File(dir, t.file.name + ".v.tmp")
+            val audioTmp = File(dir, t.file.name + ".a.tmp")
+            try {
+                streamToFile(t.url, t.headers, videoTmp)
+                streamToFile(t.audioUrl, t.headers, audioTmp)
+                mux(videoTmp, audioTmp, t.file)
+                val check = MediaExtractor()
+                try {
+                    check.setDataSource(t.file.path)
+                    if (check.trackCount < 2) throw IOException("Hasil gabungan tidak berisi trek video dan audio")
+                } finally {
+                    check.release()
+                }
+            } finally {
+                videoTmp.delete()
+                audioTmp.delete()
+            }
+            return
+        }
         val task = find(t.id) ?: t
         val side = File(dir, t.file.name + ".parts")
         val fileLength = if (t.file.exists()) t.file.length() else 0L
@@ -434,10 +455,11 @@ object Downloader {
                 throw IOException("Ukuran berkas di link ini berbeda (${probe.total} dari ${expectedTotal} byte). Hapus lalu unduh ulang")
             }
         }
+        val threads = if (prefs.connections > 0) prefs.connections else autoThreads(probe.total)
         if (side.exists() && probe.supportsRanges && probe.total > 0) {
-            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 16))
-        } else if (!partial && prefs.connections > 1 && probe.supportsRanges && probe.total > 4L * 1024 * 1024) {
-            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 16))
+            runHttpParallel(t, probe.total, threads.coerceIn(2, 16))
+        } else if (!partial && threads > 1 && probe.supportsRanges && probe.total > 1L * 1024 * 1024) {
+            runHttpParallel(t, probe.total, threads.coerceIn(2, 16))
         } else {
             runHttpSingle(t, probe.total)
         }
@@ -445,6 +467,34 @@ object Downloader {
         val completed = find(t.id) ?: t
         if (completed.total > 0 && (t.file.length() != completed.total || completed.done != completed.total)) {
             throw IOException("Unduhan tidak lengkap: ${t.file.length()} dari ${completed.total} byte")
+        }
+    }
+
+    private fun autoThreads(size: Long): Int {
+        val manager = app.getSystemService(ConnectivityManager::class.java)
+        val capabilities = manager?.activeNetwork?.let { network -> manager.getNetworkCapabilities(network) }
+        if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) return 12
+        return when {
+            size > 50_000_000L -> 8
+            size > 0L && size < 5_000_000L -> 2
+            else -> 4
+        }
+    }
+
+    private suspend fun streamToFile(url: String, headers: Map<String, String>, file: File) {
+        client.newCall(req(url, headers)).execute().use { response ->
+            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            val body = response.body ?: throw IOException("Respons kosong")
+            FileOutputStream(file).use { output ->
+                val input = body.byteStream()
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer, 0, count)
+                }
+            }
         }
     }
 
@@ -694,7 +744,7 @@ object Downloader {
         var t = t0
         val h = t0.headers
         val tries = t0.retries.coerceAtLeast(1)
-        val conns = prefs.connections.coerceIn(1, 16)
+        val conns = 6
 
         suspend fun getSeg(s: String): ByteArray {
             var attempt = 0
@@ -869,6 +919,11 @@ object Downloader {
                     ex.selectTrack(i)
                     tracks++
                 }
+                if ((video != null && audio != null && (!gotV || !gotA)) ||
+                    (audio != null && video == null && !gotA) ||
+                    (video != null && audio == null && !gotV && !gotA)) {
+                    throw IOException("Sumber tidak memiliki trek media yang diharapkan")
+                }
                 maps.add(map)
             }
             if (tracks == 0) throw IOException("Tidak ada trek yang dapat digabung")
@@ -907,6 +962,15 @@ object Downloader {
             try { if (started) muxer.stop() } catch (_: Exception) { }
             muxer.release()
             exs.forEach { it.release() }
+        }
+        if (video != null && audio != null) {
+            val verify = MediaExtractor()
+            try {
+                verify.setDataSource(out.path)
+                if (verify.trackCount < 2) throw IOException("Hasil mux tidak memiliki dua trek media")
+            } finally {
+                verify.release()
+            }
         }
     }
 

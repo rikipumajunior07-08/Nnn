@@ -318,7 +318,7 @@ fun SettingsScreen(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
                             Text(
-                                text = "${prefs.connections} Thread",
+                                text = if (prefs.connections == 0) "Auto" else "${prefs.connections} Thread",
                                 color = MaterialTheme.colorScheme.secondary,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -329,15 +329,15 @@ fun SettingsScreen(
                     Slider(
                         value = prefs.connections.toFloat(),
                         onValueChange = { prefs.changeConnections(it.toInt()) },
-                        valueRange = 1f..16f,
-                        steps = 14,
+                        valueRange = 0f..16f,
+                        steps = 15,
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.secondary,
                             activeTrackColor = MaterialTheme.colorScheme.primary
                         )
                     )
                     Text(
-                        text = "File HTTP dibagi per rentang byte, segmen HLS diunduh paralel. 1 = nonaktif",
+                        text = "Auto: 2 thread (<5 MB), 4 (5–50 MB), 8 (>50 MB), atau 12 via Wi-Fi; HLS memakai 6.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         fontSize = 11.sp
                     )
