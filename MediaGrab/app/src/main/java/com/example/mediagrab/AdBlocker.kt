@@ -29,6 +29,12 @@ object AdBlocker {
     )
 
     @Volatile private var domains: Set<String> = emptySet()
+    private val builtInDomains = setOf(
+        "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+        "adnxs.com", "popads.net", "popcash.net", "exoclick.com",
+        "juicyads.com", "propellerads.com", "trafficjunky.com",
+        "trafficjunky.net", "adsterra.com", "onclickads.net"
+    )
     private var appCtx: Context? = null
 
     /** Jumlah aturan domain yang aktif (untuk ditampilkan di Pengaturan). */
@@ -133,7 +139,7 @@ object AdBlocker {
         var h = host?.lowercase() ?: return false
         val set = domains
         while (true) {
-            if (h in set) return true
+            if (h in builtInDomains || h in set) return true
             val i = h.indexOf('.')
             if (i < 0) return false
             h = h.substring(i + 1)

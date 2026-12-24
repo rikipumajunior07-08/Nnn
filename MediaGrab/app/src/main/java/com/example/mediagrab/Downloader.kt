@@ -10,10 +10,12 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.ConnectivityManager
 import android.net.Uri
+import android.media.RingtoneManager
 import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Deferred
@@ -332,6 +334,13 @@ object Downloader {
         val now = System.currentTimeMillis()
         change(id) { it.copy(state = DlState.DONE, speed = 0, publicUri = pub, size = size, ended = now,
             done = if (it.total > 0) it.total else it.done) }
+        try {
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)?.let { soundUri ->
+                RingtoneManager.getRingtone(app, soundUri)?.play()
+            }
+        } catch (e: RuntimeException) {
+            Log.w("MediaGrab", "Could not play download-complete notification sound", e)
+        }
     }
 
     /** Salin ke folder pilihan pengguna (Storage Access Framework). */
@@ -426,9 +435,9 @@ object Downloader {
             }
         }
         if (side.exists() && probe.supportsRanges && probe.total > 0) {
-            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 8))
+            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 16))
         } else if (!partial && prefs.connections > 1 && probe.supportsRanges && probe.total > 4L * 1024 * 1024) {
-            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 8))
+            runHttpParallel(t, probe.total, prefs.connections.coerceIn(2, 16))
         } else {
             runHttpSingle(t, probe.total)
         }
@@ -449,7 +458,7 @@ object Downloader {
                 throw IOException("Tidak dapat membaca progres tiap bagian", e)
             }
         } else null
-        val n = (saved?.size?.minus(1) ?: conns).coerceIn(2, 8)
+        val n = (saved?.size?.minus(1) ?: conns).coerceIn(2, 16)
         val chunk = (total + n - 1) / n
         val starts = LongArray(n) { it * chunk }
         val ends = LongArray(n) { minOf(total - 1, (it + 1) * chunk - 1) }
@@ -685,7 +694,7 @@ object Downloader {
         var t = t0
         val h = t0.headers
         val tries = t0.retries.coerceAtLeast(1)
-        val conns = prefs.connections.coerceIn(1, 8)
+        val conns = prefs.connections.coerceIn(1, 16)
 
         suspend fun getSeg(s: String): ByteArray {
             var attempt = 0

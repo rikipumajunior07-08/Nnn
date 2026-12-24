@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.*
@@ -136,6 +137,8 @@ private fun play(ctx: Context, t: DownloadTask) {
 
 @Composable
 fun DownloadsScreen(
+    prefs: Prefs,
+    pageTitle: String,
     onOpenBrowser: () -> Unit,
     onOpenSettings: () -> Unit,
     onRefreshInBrowser: (String?) -> Unit,
@@ -321,7 +324,7 @@ fun DownloadsScreen(
                 if (wide) {
                     val selected = shown.firstOrNull { it.id == selectedId }
                     selected?.let {
-                        InspectorPanel(it, Modifier.width((maxWidth * 0.38f).coerceIn(280.dp, 420.dp)))
+                        InspectorPanel(it, Modifier.width((this@BoxWithConstraints.maxWidth * 0.38f).coerceIn(280.dp, 420.dp)))
                     }
                 }
             }
@@ -339,7 +342,7 @@ fun DownloadsScreen(
         )
     }
 
-    if (showAdd) AddUrlDialog { showAdd = false }
+    if (showAdd) AddUrlDialog(prefs, pageTitle, onClose = { showAdd = false })
 }
 
 @Composable
@@ -707,27 +710,73 @@ private fun RefreshDialog(t: DownloadTask, onBrowse: (String?) -> Unit, onClose:
 }
 
 @Composable
-private fun AddUrlDialog(onClose: () -> Unit) {
+private fun AddUrlDialog(prefs: Prefs, pageTitle: String, onClose: () -> Unit) {
     var url by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var connections by remember { mutableIntStateOf(listOf(1, 4, 8, 16).minBy { kotlin.math.abs(it - prefs.connections) }) }
+    var menu by remember { mutableStateOf(false) }
+    val size by produceState(-1L, url) {
+        value = if (url.startsWith("http://") || url.startsWith("https://")) {
+            MediaProbe.size(url, emptyMap())
+        } else -1L
+    }
+    LaunchedEffect(url, pageTitle) {
+        if (name.isBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
+            val suggested = URLUtil.guessFileName(url, null, null)
+            name = if (suggested.substringBeforeLast('.', "").matches(Regex("0|master|index", RegexOption.IGNORE_CASE))) {
+                "${baseName(pageTitle, url)}.${suggested.substringAfterLast('.', "mp4")}"
+            } else suggested
+        }
+    }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("Tambah unduhan") },
+        title = { Text("Konfirmasi unduhan") },
         text = {
-            OutlinedTextField(
-                value = url, onValueChange = { url = it },
-                label = { Text("Tautan (http/https)") }, maxLines = 3,
-                modifier = Modifier.fillMaxWidth()
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = url, onValueChange = { url = it; name = ""; error = null },
+                    label = { Text("Tautan (http/https)") }, maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it },
+                    label = { Text("Nama berkas") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Koneksi paralel", modifier = Modifier.weight(1f))
+                    Box {
+                        TextButton(onClick = { menu = true }) { Text("$connections") }
+                        DropdownMenu(menu, { menu = false }) {
+                            listOf(1, 4, 8, 16).forEach { count ->
+                                DropdownMenuItem(
+                                    text = { Text(if (count == connections) "✓ $count" else "$count") },
+                                    onClick = { connections = count; menu = false }
+                                )
+                            }
+                        }
+                    }
+                }
+                Text(
+                    if (size > 0) "Estimasi ukuran: ${fmtSize(size)}" else "Estimasi ukuran: belum diketahui",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 12.sp
+                )
+            }
         },
         confirmButton = {
             TextButton({
                 val u = url.trim()
-                if (u.startsWith("http://") || u.startsWith("https://")) {
+                if ((u.startsWith("http://") || u.startsWith("https://")) && Uri.parse(u).host != null) {
                     val type = MediaSniffer.match(u) ?: "file"
-                    Downloader.enqueue(MediaItem(u, type, emptyMap(), URLUtil.guessFileName(u, null, null)))
+                    val fileName = name.trim().ifBlank { URLUtil.guessFileName(u, null, null) }
+                    prefs.changeConnections(connections)
+                    Downloader.enqueue(MediaItem(u, type, emptyMap(), fileName))
                     onClose()
-                }
-            }) { Text("Mulai") }
+                } else error = "Tautan harus berupa URL http:// atau https:// yang valid"
+            }) { Text("Mulai unduhan") }
         },
         dismissButton = { TextButton(onClose) { Text("Batal") } }
     )

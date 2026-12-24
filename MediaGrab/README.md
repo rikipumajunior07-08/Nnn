@@ -9,13 +9,13 @@ Browser dengan pemblokir iklan, penangkap media, dan download manager (Kotlin + 
 ## Fitur
 - Browser: blokir iklan (blocklist.txt), blokir pop-up/redirect skema aneh, mode desktop, markah, muat ulang, hapus cache/cookie.
 - Penangkap media: deteksi lewat request jaringan (mp4, webm, mkv, mp3, m4a, aac, ogg, m3u8, mpd) dan lewat tag <video>/<audio>/og:video.
-- Download manager: antrean (3 bersamaan), jeda/lanjut, daftar tersimpan antar sesi, notifikasi + Foreground Service, opsi Wi-Fi saja.
+- Download manager: antrean (3 bersamaan), jeda/lanjut, daftar tersimpan antar sesi, notifikasi progres + Foreground Service, suara notifikasi saat selesai, opsi Wi-Fi saja.
 - HLS (.m3u8) tanpa enkripsi: pilih kualitas tertinggi, gabung jadi .ts atau .mp4 (fMP4), coba ulang segmen.
 - Dialog "Berkas terdeteksi!" gaya 1DM: tiap kualitas HLS (resolusi, perkiraan ukuran, jumlah bagian, durasi) tampil sebagai pilihan sendiri, "Video + audio" atau "Tidak ada suara".
 - Audio terpisah (EXT-X-MEDIA) diunduh lalu digabung dengan video menjadi MP4 (MediaMuxer, eksperimental).
-- Dialog "Unduh berkas!": ubah tautan dan nama file, judul halaman sebagai nama, Wi-Fi saja, coba lagi, konversi .ts ke .mp4, tombol Tambah (antre, dijeda) / Mulai.
+- Dialog "Unduh berkas!": ubah tautan dan nama file, judul halaman sebagai nama, estimasi ukuran, pilihan 1/4/8/16 koneksi, Wi-Fi saja, coba lagi, konversi .ts ke .mp4, tombol Tambah (antre, dijeda) / Mulai. Tautan manual juga meminta konfirmasi sebelum dimulai.
 - Daftar Unduhan punya filter: Semuanya, Mengunduh, Selesai, Galat, Dijeda.
-- Multi-koneksi (1-8, default 4): file HTTP dibagi per rentang byte (Range) dan bisa dilanjutkan per bagian; segmen HLS diunduh paralel tapi ditulis berurutan.
+- Multi-koneksi (1-16, default 4): file HTTP dibagi per rentang byte (Range) dan bisa dilanjutkan per bagian; segmen HLS diunduh paralel tapi ditulis berurutan.
 - Tampilan gaya 1DM: bilah alamat (kotak jumlah tab, ikon kunci, muat ulang/berhenti, ikon unduhan dengan lencana jumlah berkas terdeteksi, menu), panel Tab dari kiri (cari, tutup, tutup semua, kembali/beranda/maju, tab baru).
 - Daftar Unduhan gaya 1DM: ikon per jenis file, tab status, urutkan, cari, waktu berjalan, tombol Tambah (+), menu per item (putar, lokasi folder, salin tautan).
 - Folder unduhan pilihan sendiri (Storage Access Framework): dari dialog "Unduh berkas!" atau Pengaturan. Bila dipilih, menggantikan "Simpan ke galeri".
@@ -43,7 +43,7 @@ Browser dengan pemblokir iklan, penangkap media, dan download manager (Kotlin + 
 
 ## Pembaruan fix14
 - Deteksi media hanya saat video diputar: permintaan jaringan yang mirip media (m3u8/mp4/dll.) disimpan diam-diam, lalu baru ditampilkan saat (a) elemen video/audio benar-benar berjalan (bukan loop, bukan pratinjau mungil/senyap, bukan klip < 10 dtk) atau (b) layar diketuk sebelum permintaan itu (menjangkau pemutar di dalam iframe). Bila belum ada, dialog memberi petunjuk dan tombol "Tampilkan semua yang ditemukan (N)". Bisa dimatikan di Pengaturan > Deteksi media saat video diputar. Klip HLS < 10 dtk disembunyikan (juga bisa dimatikan).
-- AdBlock diperkuat: blocklist bawaan diperluas; daftar filter (EasyList, ABPindo, Peter Lowe, uBlock) diunduh otomatis tiap 7 hari atau lewat tombol "Perbarui daftar filter iklan" di Pengaturan; hanya permintaan pihak ketiga yang diblokir; pop-up (window.open / target=_blank) diblokir; pengalihan paksa ke domain iklan dibatalkan; CSS penyembunyi iklan umum dan pembersih overlay transparan penangkap klik disuntikkan ke halaman.
+- AdBlock dapat diaktif/nonaktifkan di Pengaturan: blocklist bawaan mencakup domain iklan/tracker umum; daftar filter (EasyList, ABPindo, Peter Lowe, uBlock) diperbarui otomatis tiap 7 hari; pop-up diblokir dan redirect lintas domain tanpa klik pengguna dicegah saat aktif; CSS penyembunyi iklan umum dan pembersih overlay penangkap klik disuntikkan ke halaman.
 
 ## Pembaruan fix15
 - Dialog "Berkas terdeteksi!" dan "Unduh berkas!" diberi tampilan datar gaya 1DM (saring, sortir, menu per berkas; salin, putar, bagikan, ubah tautan, jumlah koneksi).

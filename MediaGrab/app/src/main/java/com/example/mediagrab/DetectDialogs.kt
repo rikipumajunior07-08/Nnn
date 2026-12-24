@@ -428,7 +428,7 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
                     Box {
                         FlatIcon(Icons.Outlined.Dns, "Jumlah koneksi", dim) { connMenu = true }
                         DropdownMenu(connMenu, { connMenu = false }) {
-                            (1..8).forEach { n ->
+                            listOf(1, 4, 8, 16).forEach { n ->
                                 DropdownMenuItem(
                                     text = { Text(if (n == prefs.connections) "✓ $n koneksi" else "$n koneksi") },
                                     onClick = { prefs.changeConnections(n); connMenu = false }

@@ -71,6 +71,15 @@ private const val DESKTOP_UA =
 
 const val HOME_URL = "https://duckduckgo.com"
 
+private val compoundPublicSuffixes = setOf("co.uk", "com.au", "co.jp", "com.br", "co.nz", "co.in")
+
+private fun siteDomain(host: String?): String? {
+    val labels = host?.lowercase()?.trimEnd('.')?.split('.') ?: return null
+    if (labels.size < 2) return host
+    val suffix = labels.takeLast(2).joinToString(".")
+    return labels.takeLast(if (suffix in compoundPublicSuffixes) 3 else 2).joinToString(".")
+}
+
 /** Satu tab browser: WebView sendiri, alamat, judul, dan media yang terdeteksi di halamannya. */
 class TabState(
     val id: Int, private val context: Context, val prefs: Prefs, startUrl: String,
@@ -96,6 +105,7 @@ class TabState(
     /** Tautan yang baru ditekan lama; layar peramban menampilkan pilihannya. */
     var longLink by mutableStateOf<String?>(null)
     @Volatile private var pageHost: String? = null
+    @Volatile private var navigationHost: String? = siteDomain(Uri.parse(startUrl).host)
     @Volatile private var lastTap = 0L
     private var downAt = 0L
     private var downX = 0f
@@ -285,8 +295,15 @@ class TabState(
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val s = request.url.scheme
                 if (s != "http" && s != "https") return true   // blokir intent://, market://, dll.
-                // pengalihan paksa ke domain iklan (popunder) dibatalkan
-                return prefs.adBlock && AdBlocker.shouldBlock(request.url.host, pageHost)
+                val host = request.url.host
+                if (request.isForMainFrame && request.hasGesture()) {
+                    navigationHost = siteDomain(host)
+                } else if (prefs.adBlock && request.isForMainFrame) {
+                    val targetSite = siteDomain(host)
+                    if (targetSite != null && navigationHost != null && targetSite != navigationHost) return true
+                }
+                // Pengalihan paksa ke domain luar dan domain iklan/popunder dibatalkan.
+                return prefs.adBlock && AdBlocker.shouldBlock(host, pageHost)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -389,6 +406,7 @@ class TabState(
             t.contains('.') && !t.contains(' ') -> "https://$t"
             else -> "https://duckduckgo.com/?q=" + Uri.encode(t)
         }
+        navigationHost = siteDomain(Uri.parse(target).host)
         webView.loadUrl(target)
     }
 
