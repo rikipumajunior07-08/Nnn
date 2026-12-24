@@ -75,7 +75,11 @@ data class DownloadTask(
     val parts: Int = 0,
     val dash: Boolean = false,
     val dashVideoId: String? = null,
-    val dashAudioId: String? = null
+    val dashAudioId: String? = null,
+    val totalParts: Int = 0,
+    val threads: Int = 0,
+    val threadsAuto: Boolean = false,
+    val resolution: String? = null
 ) {
     val videoUrl: String? get() = url.takeIf { mediaKind == HlsMediaKind.VIDEO }
 }
@@ -149,7 +153,16 @@ object Downloader {
             audioUrl = item.audioUrl, wifiOnly = opts.wifiOnly,
             retries = if (opts.retry) 3 else 1, convert = opts.convert,
             started = System.currentTimeMillis(), mediaKind = item.mediaKind, dash = dash,
-            dashVideoId = item.dashVideoId, dashAudioId = item.dashAudioId
+            dashVideoId = item.dashVideoId, dashAudioId = item.dashAudioId,
+            totalParts = item.totalParts,
+            threads = when {
+                hls -> 6
+                dash && !item.dashAudioId.isNullOrEmpty() -> 2
+                dash -> 1
+                else -> 0
+            },
+            threadsAuto = !hls && !dash && prefs.connections == 0,
+            resolution = item.resolution
         )
         tasks.update { it + t }
         persist()
@@ -165,6 +178,11 @@ object Downloader {
     }
 
     fun resume(id: Long) = start(id)
+
+    fun setRefreshTarget(id: Long?) {
+        refreshTarget.value = id
+        store.edit().putLong("refreshTarget", id ?: 0L).apply()
+    }
 
     /**
      * Ganti tautan unduhan yang gagal/dijeda (mis. link kedaluwarsa) lalu lanjutkan dari bagian yang
@@ -185,11 +203,13 @@ object Downloader {
                 mediaKind = if (it.hls) item.mediaKind else it.mediaKind,
                 dashVideoId = if (it.dash) item.dashVideoId else it.dashVideoId,
                 dashAudioId = if (it.dash) item.dashAudioId else it.dashAudioId,
+                totalParts = item.totalParts.takeIf { parts -> parts > 0 } ?: it.totalParts,
+                resolution = item.resolution ?: it.resolution,
                 error = null
             )
         }
         persist()
-        refreshTarget.value = null
+        setRefreshTarget(null)
         start(id)
         return null
     }
@@ -289,7 +309,9 @@ object Downloader {
             l.map {
                 if (it.id != id) it else f(it).also { n ->
                     if (n.state != it.state || n.publicUri != it.publicUri ||
-                        n.total != it.total || n.parts != it.parts) important = true
+                        n.total != it.total || n.parts != it.parts || n.totalParts != it.totalParts ||
+                        n.threads != it.threads || n.threadsAuto != it.threadsAuto ||
+                        n.resolution != it.resolution) important = true
                 }
             }
         }
@@ -541,6 +563,7 @@ object Downloader {
     private fun probeRange(t: DownloadTask): RangeProbe {
         val request = req(t.url, t.headers).newBuilder().header("Range", "bytes=0-0").build()
         client.newCall(request).execute().use { response ->
+            requireMediaResponse(response, "berkas")
             val advertised = response.header("Accept-Ranges")
             if (response.code == 206) {
                 val match = Regex("""bytes\s+0-0/(\d+)""", RegexOption.IGNORE_CASE)
@@ -591,6 +614,19 @@ object Downloader {
             if (partial) throw IOException("Tidak dapat memvalidasi link untuk melanjutkan unduhan", e)
             RangeProbe(-1L, false, null)
         }
+        val selectedThreads = if (prefs.connections > 0) prefs.connections else autoThreads(probe.total)
+        val parallel = if (side.exists()) {
+            probe.supportsRanges && probe.total > 0
+        } else {
+            !partial && selectedThreads > 1 && probe.supportsRanges && probe.total > 1L * 1024 * 1024
+        }
+        change(t.id) {
+            it.copy(
+                total = probe.total.takeIf { total -> total > 0 } ?: it.total,
+                threads = if (parallel) selectedThreads.coerceIn(2, 16) else 1,
+                threadsAuto = prefs.connections == 0
+            )
+        }
         if (partial) {
             if (expectedTotal <= 0) {
                 throw IOException("Ukuran berkas sebelumnya tidak diketahui; mulai ulang agar data tidak tercampur")
@@ -602,7 +638,7 @@ object Downloader {
                 throw IOException("Ukuran berkas di link ini berbeda (${probe.total} dari ${expectedTotal} byte). Hapus lalu unduh ulang")
             }
         }
-        val threads = if (prefs.connections > 0) prefs.connections else autoThreads(probe.total)
+        val threads = selectedThreads
         if (side.exists() && probe.supportsRanges && probe.total > 0) {
             runHttpParallel(t, probe.total, threads.coerceIn(2, 16))
         } else if (!partial && threads > 1 && probe.supportsRanges && probe.total > 1L * 1024 * 1024) {
@@ -630,7 +666,7 @@ object Downloader {
 
     private suspend fun streamToFile(url: String, headers: Map<String, String>, file: File) {
         client.newCall(req(url, headers)).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            requireMediaResponse(response, "berkas")
             val body = response.body ?: throw IOException("Respons kosong")
             FileOutputStream(file).use { output ->
                 val input = body.byteStream()
@@ -693,7 +729,7 @@ object Downloader {
             if (!tmp.renameTo(side)) throw IOException("Tidak dapat menyimpan progres bagian")
         }
         if (saved == null) save()
-        change(t.id) { it.copy(total = total, parts = n) }
+        change(t.id) { it.copy(total = total, parts = 0, threads = n) }
 
         suspend fun worker(i: Int) {
             var failures = 0
@@ -705,6 +741,7 @@ object Downloader {
                         .header("Range", "bytes=$start-${ends[i]}").build()
                     client.newCall(request).execute().use { response ->
                         if (response.code != 206) throw IOException("Server tidak mendukung Range (HTTP ${response.code})")
+                        requireMediaResponse(response, "bagian unduhan")
                         val range = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
                             .matchEntire(response.header("Content-Range")?.trim().orEmpty())
                         val rangeStart = range?.groupValues?.get(1)?.toLongOrNull()
@@ -752,7 +789,7 @@ object Downloader {
                         val now = System.nanoTime()
                         val bytes = doneBytes()
                         val speed = ((bytes - lastBytes) * 1_000_000_000L) / maxOf(1L, now - lastTime)
-                        change(t.id) { it.copy(done = bytes, total = total, speed = speed, parts = n) }
+                        change(t.id) { it.copy(done = bytes, total = total, speed = speed, parts = 0, threads = n) }
                         save()
                         lastTime = now
                         lastBytes = bytes
@@ -773,7 +810,7 @@ object Downloader {
             !t.file.exists() || t.file.length() != total) {
             throw IOException("Pemeriksaan integritas unduhan gagal")
         }
-        change(t.id) { it.copy(done = total, total = total, speed = 0, parts = n) }
+        change(t.id) { it.copy(done = total, total = total, speed = 0, parts = 0, threads = n) }
     }
 
     /** Single stream with strict Content-Range validation when resuming. */
@@ -787,7 +824,7 @@ object Downloader {
                 if (t.total > 0 && existing == t.total && t.done == t.total) return
                 throw IOException("Server menolak rentang resume; unduhan tidak lengkap")
             }
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            requireMediaResponse(response, "berkas")
             val body = response.body ?: throw IOException("Respons kosong")
             val resumed = response.code == 206
             val range = if (resumed) {
@@ -812,7 +849,9 @@ object Downloader {
             if (body.contentLength() >= 0 && expectedBody > 0 && body.contentLength() != expectedBody) {
                 throw IOException("Panjang respons tidak sesuai ukuran berkas")
             }
-            change(t.id) { it.copy(total = total, parts = 1) }
+            change(t.id) {
+                it.copy(total = total, parts = 0, threads = 1, threadsAuto = prefs.connections == 0)
+            }
             var done = base
             var lastTime = System.nanoTime()
             var lastBytes = done
@@ -828,7 +867,7 @@ object Downloader {
                         val now = System.nanoTime()
                         if (now - lastTime > 500_000_000L) {
                             val speed = ((done - lastBytes) * 1_000_000_000L) / (now - lastTime)
-                            change(t.id) { it.copy(done = done, total = total, speed = speed, parts = 1) }
+                            change(t.id) { it.copy(done = done, total = total, speed = speed, parts = 0, threads = 1) }
                             lastTime = now
                             lastBytes = done
                         }
@@ -840,15 +879,29 @@ object Downloader {
                 throw IOException("Unduhan terputus: bagian hanya ${done - base} dari $expectedBody byte")
             }
             if (total > 0 && done != total) throw IOException("Ukuran akhir tidak cocok dengan Content-Length")
-            change(t.id) { it.copy(done = done, total = if (total > 0) total else done, speed = 0, parts = 1) }
+            change(t.id) {
+                it.copy(done = done, total = if (total > 0) total else done, speed = 0, parts = 0, threads = 1)
+            }
         }
     }
 
     private fun hget(u: String, h: Map<String, String>): String =
         client.newCall(req(u, h)).execute().use { r ->
-            if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+            requireMediaResponse(r, "playlist HLS")
             r.body!!.string()
         }
+
+    private fun requireMediaResponse(response: okhttp3.Response, resource: String) {
+        val contentType = response.body?.contentType()?.let { "${it.type}/${it.subtype}" }
+        if (response.code != 200 && response.code != 206) {
+            throw IOException("HTTP ${response.code} saat mengunduh $resource${contentType?.let { " ($it)" } ?: ""}")
+        }
+        if (contentType?.equals("text/html", true) == true ||
+            contentType?.equals("application/json", true) == true ||
+            contentType?.equals("text/json", true) == true) {
+            throw IOException("HTTP ${response.code} saat mengunduh $resource: respons bukan data media ($contentType)")
+        }
+    }
 
     /** URL playlist media (memilih kualitas tertinggi bila master) beserta isinya. */
     private fun resolvePlaylist(url: String, h: Map<String, String>): Pair<String, String> {
@@ -864,7 +917,7 @@ object Downloader {
                 val next = lines.drop(i + 1).firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
                 if (bw > bestBw) { bestBw = bw; best = next }
             }
-            playUrl = URI(playUrl).resolve((best ?: throw IOException("Playlist tidak valid")).trim()).toString()
+            playUrl = resolveMediaUrl(playUrl, (best ?: throw IOException("Playlist tidak valid")).trim())
             text = hget(playUrl, h)
         }
         return playUrl to text
@@ -876,9 +929,9 @@ object Downloader {
             throw IOException("Stream terenkripsi, tidak didukung")
         val items = mutableListOf<String>()
         val mapUri = Regex("#EXT-X-MAP:.*URI=\"([^\"]+)\"").find(text)?.groupValues?.get(1)
-        if (mapUri != null) items.add(URI(playUrl).resolve(mapUri).toString())
+        if (mapUri != null) items.add(resolveMediaUrl(playUrl, mapUri))
         text.lines().filter { it.isNotBlank() && !it.startsWith("#") }
-            .forEach { items.add(URI(playUrl).resolve(it.trim()).toString()) }
+            .forEach { items.add(resolveMediaUrl(playUrl, it.trim())) }
         if (items.size <= (if (mapUri != null) 1 else 0)) throw IOException("Tidak ada segmen")
         return items to (mapUri != null)
     }
@@ -898,36 +951,37 @@ object Downloader {
         val videoTmp = File(dir, task.file.name + ".dash-video.tmp")
         val audioTmp = File(dir, task.file.name + ".dash-audio.tmp")
         val total = (selected.video.segments.size + (audio?.segments?.size ?: 0)).toLong()
+        change(task.id) { it.copy(totalParts = total.toInt(), threads = if (audio == null) 1 else 2) }
         val completed = AtomicLong(0L)
 
         suspend fun downloadSegments(urls: List<String>, file: File) {
-            var successful = 0
-            var missing = 0
             FileOutputStream(file).use { output ->
                 for (url in urls) {
                     currentCoroutineContext().ensureActive()
                     var bytes: ByteArray? = null
+                    var lastError: IOException? = null
                     repeat(task.retries.coerceAtLeast(1)) { attempt ->
                         if (bytes != null) return@repeat
                         try {
                             client.newCall(req(url, task.headers)).execute().use { response ->
-                                if (!response.isSuccessful) throw IOException("HTTP ${response.code} saat mengunduh segmen DASH")
-                                bytes = response.body?.bytes() ?: throw IOException("Segmen DASH kosong")
+                                requireMediaResponse(response, "segmen DASH")
+                                bytes = response.body?.bytes()?.takeIf { it.isNotEmpty() }
+                                    ?: throw IOException("Segmen DASH kosong")
                             }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: IOException) {
+                            lastError = e
                             if (attempt + 1 < task.retries.coerceAtLeast(1)) delay(1000)
                         }
                     }
-                    bytes?.let { output.write(it); successful++ } ?: run { missing++ }
+                    output.write(bytes ?: throw IOException(
+                        "Segmen DASH gagal setelah ${task.retries.coerceAtLeast(1)} percobaan: ${lastError?.message ?: "respons kosong"}",
+                        lastError
+                    ))
                     val done = completed.incrementAndGet()
-                    change(task.id) { it.copy(done = done, total = total, parts = done.toInt()) }
+                    change(task.id) { it.copy(done = done, total = total) }
                 }
-            }
-            if (missing > 20 || successful.toDouble() / urls.size <= 0.95) {
-                file.delete()
-                throw IOException("Segmen DASH gagal: hanya $successful dari ${urls.size} berhasil")
             }
         }
 
@@ -972,8 +1026,8 @@ object Downloader {
             while (true) {
                 try {
                     return client.newCall(req(s, h)).execute().use { r ->
-                        if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
-                        r.body!!.bytes()
+                        requireMediaResponse(r, "segmen HLS")
+                        r.body?.bytes()?.takeIf { it.isNotEmpty() } ?: throw IOException("Segmen HLS kosong")
                     }
                 } catch (e: IOException) {
                     if (++attempt >= tries) throw e
@@ -991,6 +1045,7 @@ object Downloader {
         } else emptyList()
 
         val total = (vItems.size + aItems.size).toLong()
+        change(t0.id) { it.copy(totalParts = total.toInt(), threads = conns) }
         val count = AtomicLong(0L)
         suspend fun grab(list: List<String>, f: File) {
             // Posisi terakhir disimpan di file samping (<nama>.seg: jumlah segmen + panjang file) agar bisa dilanjutkan.
@@ -1008,17 +1063,14 @@ object Downloader {
                 } catch (_: Exception) { skip = 0 }
             }
             count.addAndGet(skip.toLong())
-            if (skip > 0) change(t0.id) { it.copy(done = count.get(), total = total) }
+            if (skip > 0) change(t0.id) { it.copy(done = count.get(), total = total, totalParts = total.toInt()) }
             coroutineScope {
-                val window = ArrayDeque<Deferred<ByteArray?>>()
+                val window = ArrayDeque<Deferred<ByteArray>>()
                 var next = skip
                 FileOutputStream(f, skip > 0).use { out ->
                     var written = skip
-                    var successful = skip
-                    var missing = 0
                     var lastSave = 0L
                     fun save() {
-                        if (missing > 0) { side.delete(); return }
                         try { side.writeText("$written\n${f.length()}\n") } catch (_: Exception) { }
                     }
                     try {
@@ -1026,30 +1078,20 @@ object Downloader {
                             while (window.size < conns && next < list.size) {
                                 val s = list[next++]
                                 window.addLast(async {
-                                    try { getSeg(s) }
-                                    catch (e: CancellationException) { throw e }
-                                    catch (_: IOException) { null }
+                                    getSeg(s)
                                 })
                             }
                             currentCoroutineContext().ensureActive()
                             val bytes = window.removeFirst().await()
-                            if (bytes != null) {
-                                out.write(bytes)
-                                successful++
-                            } else missing++
+                            out.write(bytes)
                             written++
                             val c = count.incrementAndGet()
-                            change(t0.id) { it.copy(done = maxOf(it.done, c), total = total) }
+                            change(t0.id) { it.copy(done = maxOf(it.done, c), total = total, totalParts = total.toInt()) }
                             val now = System.nanoTime()
                             if (now - lastSave > 1_000_000_000L) { save(); lastSave = now }
                         }
                     } finally {
                         save()
-                    }
-                    if (missing > 20 || successful.toDouble() / list.size <= 0.95) {
-                        f.delete()
-                        side.delete()
-                        throw IOException("Segmen HLS gagal: hanya $successful dari ${list.size} berhasil")
                     }
                 }
             }
@@ -1261,6 +1303,10 @@ object Downloader {
                 put("retries", t.retries); put("convert", t.convert)
                 put("started", t.started); put("ended", t.ended); put("size", t.size)
                 put("parts", t.parts)
+                put("totalParts", t.totalParts)
+                put("threads", t.threads)
+                put("threadsAuto", t.threadsAuto)
+                put("resolution", t.resolution ?: JSONObject.NULL)
                 put("dash", t.dash)
                 put("dashVideoId", t.dashVideoId ?: JSONObject.NULL)
                 put("dashAudioId", t.dashAudioId ?: JSONObject.NULL)
@@ -1276,10 +1322,13 @@ object Downloader {
                 val o = arr.getJSONObject(i)
                 val h = o.getJSONObject("h")
                 val st = DlState.valueOf(o.getString("state"))
+                val isHls = o.getBoolean("hls")
+                val isDash = o.optBoolean("dash", false)
+                val dashAudioId = if (o.has("dashAudioId") && !o.isNull("dashAudioId")) o.getString("dashAudioId") else null
                 DownloadTask(
                     o.getLong("id"), o.getString("url"), o.getString("name"),
                     h.keys().asSequence().associateWith { h.getString(it) },
-                    o.getBoolean("hls"), File(o.getString("file")),
+                    isHls, File(o.getString("file")),
                     state = if (st == DlState.RUNNING || st == DlState.QUEUED) DlState.PAUSED else st,
                     done = o.getLong("done"), total = o.getLong("total"),
                     error = o.optString("error").ifEmpty { null },
@@ -1294,13 +1343,29 @@ object Downloader {
                     ended = o.optLong("ended", 0L),
                     size = o.optLong("size", 0L),
                     parts = o.optInt("parts", 0),
-                    dash = o.optBoolean("dash", false),
+                    dash = isDash,
                     dashVideoId = if (o.has("dashVideoId") && !o.isNull("dashVideoId")) o.getString("dashVideoId") else null,
-                    dashAudioId = if (o.has("dashAudioId") && !o.isNull("dashAudioId")) o.getString("dashAudioId") else null
+                    dashAudioId = dashAudioId,
+                    totalParts = o.optInt(
+                        "totalParts",
+                        if (isHls || isDash) o.optLong("total", 0L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt() else 0
+                    ),
+                    threads = o.optInt(
+                        "threads",
+                        when {
+                            isHls -> 6
+                            isDash && !dashAudioId.isNullOrEmpty() -> 2
+                            isDash -> 1
+                            else -> o.optInt("parts", 0)
+                        }
+                    ),
+                    threadsAuto = o.optBoolean("threadsAuto", false),
+                    resolution = if (o.has("resolution") && !o.isNull("resolution")) o.getString("resolution") else null
                 )
             }
             tasks.value = list
             ids.set((list.maxOfOrNull { it.id } ?: 0L) + 1)
+            refreshTarget.value = store.getLong("refreshTarget", 0L).takeIf { id -> list.any { it.id == id } }
         } catch (_: Exception) { /* abaikan data rusak */ }
     }
 

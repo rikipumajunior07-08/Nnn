@@ -5,6 +5,7 @@ Browser dengan pemblokir iklan, penangkap media, dan download manager (Kotlin + 
 ## Build
 1. Buka folder ini di Android Studio (Koala atau lebih baru), tunggu Gradle sync.
 2. Run di perangkat/emulator, atau Build > Build APK(s).
+3. GitHub Actions membangun varian Release; push tag `latest` untuk menerbitkan APK langsung di GitHub Releases.
 
 ## Fitur
 - Browser: blokir iklan (blocklist.txt), blokir pop-up/redirect skema aneh, mode desktop, markah, muat ulang, hapus cache/cookie.

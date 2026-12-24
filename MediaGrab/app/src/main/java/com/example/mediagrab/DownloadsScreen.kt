@@ -107,12 +107,13 @@ internal fun infoText(t: DownloadTask): String {
     if (t.state == DlState.QUEUED) return "Dalam antrean…"
     if (t.state == DlState.DONE) return if (t.size > 0) "Selesai • ${fmtSize(t.size)}" else "Selesai"
     if (t.state == DlState.RUNNING && t.url.isEmpty()) return "Mengekstrak audio…"
-    if (t.hls && t.total > 0 && t.done >= t.total) return "Menggabung / mengonversi…"
+    if ((t.hls || t.dash) && t.total > 0 && t.done >= t.total) return "Menggabung / mengonversi…"
     return when {
-        t.hls && t.total > 0 -> "Bagian ${t.done} dari ${t.total}"
+        (t.hls || t.dash) && t.total > 0 ->
+            "Bagian ${t.done} dari ${t.total} • ${t.totalParts} parts (${t.threads} threads)"
         t.total > 0 -> "${fmtSize(t.done)} / ${fmtSize(t.total)}" +
             (if (t.state == DlState.RUNNING) " • ${fmtSpeed(t.speed)}" else "") +
-            (if (t.parts > 0) " • ${t.parts} parts" else "") +
+            (if (t.threads > 0) " • ${t.threads} threads${if (t.threadsAuto) " (Auto)" else ""}" else "") +
             (if (t.state == DlState.RUNNING && t.speed > 0) {
                 val etaMs = (((t.total - t.done).coerceAtLeast(0).toDouble() / t.speed) * 1000).toLong()
                 " • ETA ${fmtElapsed(etaMs)}"
@@ -544,7 +545,7 @@ private fun TaskRow(
                 TextButton({
                     showRetry = false
                     val page = t.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-                    Downloader.refreshTarget.value = t.id
+                    Downloader.setRefreshTarget(t.id)
                     onRefreshInBrowser(page)
                 }) { Text("Buka di peramban") }
             },
@@ -602,8 +603,18 @@ private fun InspectorDetails(t: DownloadTask, ctx: Context) {
         Text(t.url.ifEmpty { "—" }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
         Text("Lokasi: ${Folders.locationOf(t)}", fontSize = 12.sp)
-        Text("Progress: ${fmtSize(t.done)} / ${if (t.total > 0) fmtSize(t.total) else "?"}", fontSize = 12.sp)
-        Text("Parts / threads: ${t.parts.takeIf { it > 0 } ?: "Belum diketahui"}", fontSize = 12.sp)
+        val progress = if (t.hls || t.dash) {
+            "${t.done} / ${t.total.takeIf { it > 0 } ?: "?"} parts"
+        } else {
+            "${fmtSize(t.done)} / ${if (t.total > 0) fmtSize(t.total) else "?"}"
+        }
+        Text("Progress: $progress", fontSize = 12.sp)
+        val partsThreads = when {
+            t.totalParts > 0 -> "${t.totalParts} parts (${t.threads} threads)"
+            t.threads > 0 -> "${t.threads} threads${if (t.threadsAuto) " (Auto)" else ""}"
+            else -> "Belum diketahui"
+        }
+        Text("Parts / threads: $partsThreads", fontSize = 12.sp)
         Text("Status: ${statusLabel(t)}${t.error?.let { " • $it" } ?: ""}", fontSize = 12.sp)
         if (t.url.isNotEmpty()) {
             TextButton(onClick = {
@@ -687,7 +698,7 @@ private fun RefreshDialog(t: DownloadTask, onBrowse: (String?) -> Unit, onClose:
                 )
                 TextButton({
                     val page = t.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
-                    Downloader.refreshTarget.value = t.id
+                    Downloader.setRefreshTarget(t.id)
                     onClose()
                     onBrowse(page)
                 }) { Text("Cari link baru di peramban") }

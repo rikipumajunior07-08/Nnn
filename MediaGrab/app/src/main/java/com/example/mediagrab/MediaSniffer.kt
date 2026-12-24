@@ -1,5 +1,30 @@
 package com.example.mediagrab
 
+import java.net.URI
+
+internal fun resolveMediaUrl(baseUrl: String, reference: String): String {
+    val base = URI(baseUrl)
+    val ref = URI(reference)
+    val resolved = base.resolve(ref)
+    val baseQuery = base.rawQuery ?: return resolved.toASCIIString()
+    if (ref.isAbsolute || ref.rawAuthority != null) return resolved.toASCIIString()
+    val existingQuery = resolved.rawQuery.orEmpty()
+    val existingNames = existingQuery.split('&').filter { it.isNotEmpty() }
+        .map { it.substringBefore('=') }.toSet()
+    val inherited = baseQuery.split('&').filter { it.isNotEmpty() }
+        .filter { it.substringBefore('=') !in existingNames }
+    if (inherited.isEmpty()) return resolved.toASCIIString()
+
+    val value = resolved.toASCIIString()
+    val fragment = value.indexOf('#')
+    val url = if (fragment >= 0) value.substring(0, fragment) else value
+    val suffix = if (fragment >= 0) value.substring(fragment) else ""
+    val query = listOf(existingQuery, inherited.joinToString("&")).filter { it.isNotEmpty() }.joinToString("&")
+    val queryStart = url.indexOf('?')
+    val path = if (resolved.rawQuery == null) url else url.substring(0, queryStart)
+    return "$path?$query$suffix"
+}
+
 data class MediaItem(
     val url: String,
     val type: String,
@@ -11,7 +36,8 @@ data class MediaItem(
     val resolution: String? = null,
     val language: String? = null,
     val dashVideoId: String? = null,
-    val dashAudioId: String? = null
+    val dashAudioId: String? = null,
+    val totalParts: Int = 0
 ) {
     val downloadVideoUrl: String get() = videoUrl ?: url
 }
@@ -19,6 +45,11 @@ data class MediaItem(
 enum class HlsMediaKind { VIDEO, AUDIO, SUBTITLE }
 
 object MediaSniffer {
+    private val fragmentPath = Regex(
+        """(?i)(?:^|/)(?:seg-|frag-|chunk-)|segment|init\.mp4|\.m4s$|\.ts$"""
+    )
+    private val streamingCdnHosts = setOf("dmcdn.net", "googlevideo.com", "fbcdn.net", "twimg.com")
+
     private val regex = Regex(
         """\.(mp4|webm|mkv|mp3|m4a|aac|ogg|vtt|srt|ass|m3u8|mpd|zip|rar|7z|apk|pdf|epub)(?:[?#].*)?$""",
         RegexOption.IGNORE_CASE
@@ -62,4 +93,15 @@ object MediaSniffer {
 
     fun isDownloadableFile(type: String?): Boolean =
         type?.lowercase() in setOf("zip", "rar", "7z", "apk", "pdf", "epub")
+
+    fun isStreamingFragment(url: String): Boolean {
+        val uri = android.net.Uri.parse(url)
+        if (fragmentPath.containsMatchIn(uri.path.orEmpty())) return true
+        return uri.getQueryParameterNames().any { it.equals("range", true) || it.equals("sq", true) }
+    }
+
+    fun isStreamingCdn(url: String): Boolean {
+        val host = android.net.Uri.parse(url).host?.lowercase() ?: return false
+        return streamingCdnHosts.any { host == it || host.endsWith(".$it") }
+    }
 }

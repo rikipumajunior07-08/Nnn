@@ -5,7 +5,6 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
-import java.net.URI
 
 /** Satu pilihan unduhan dari playlist HLS (kualitas + apakah suaranya ikut). */
 data class HlsOption(
@@ -31,7 +30,13 @@ object HlsInfo {
     private fun get(url: String, headers: Map<String, String>): String {
         val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
         return client.newCall(req).execute().use { r ->
-            if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+            val contentType = r.body?.contentType()?.let { "${it.type}/${it.subtype}" }
+            if (r.code != 200 && r.code != 206) throw IOException("HTTP ${r.code} saat membaca playlist HLS")
+            if (contentType?.equals("text/html", true) == true ||
+                contentType?.equals("application/json", true) == true ||
+                contentType?.equals("text/json", true) == true) {
+                throw IOException("HTTP ${r.code} saat membaca playlist HLS: respons bukan playlist ($contentType)")
+            }
             r.body!!.string()
         }
     }
@@ -86,7 +91,7 @@ object HlsInfo {
             val a = attrs(line)
             val next = lines.subList(idx + 1, lines.size)
                 .firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: continue
-            val vUrl = URI(url).resolve(next.trim()).toString()
+            val vUrl = resolveMediaUrl(url, next.trim())
             if (!seen.add(vUrl)) continue
 
             val bw = a["BANDWIDTH"]?.toLongOrNull() ?: 0L
@@ -107,7 +112,7 @@ object HlsInfo {
                 else est
                 result.add(HlsOption(vUrl, null, w, h, bw, null, false, seg, dur, videoEst, enc))
                 audioRends.forEach { rend ->
-                    val aUrl = URI(url).resolve(rend["URI"]!!).toString()
+                    val aUrl = resolveMediaUrl(url, rend["URI"]!!)
                     val ai = info(aUrl)
                     val aDur = ai?.duration?.takeIf { it > 0 } ?: dur
                     val aEst = (aDur * 16000).toLong()
@@ -129,7 +134,7 @@ object HlsInfo {
             val subtitleGroup = a["SUBTITLES"]
             renditions.filter { it["TYPE"] == "SUBTITLES" && it["GROUP-ID"] == subtitleGroup }
                 .forEach { subtitle ->
-                    val subtitleUrl = URI(url).resolve(subtitle["URI"]!!).toString()
+                    val subtitleUrl = resolveMediaUrl(url, subtitle["URI"]!!)
                     if (seenSubtitle.add(subtitleUrl)) {
                         val si = info(subtitleUrl)
                         result.add(HlsOption(

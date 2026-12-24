@@ -294,13 +294,15 @@ class TabState(
     }
 
     private fun addPending(item: MediaItem, ts: Long) {
+        if (MediaSniffer.isStreamingFragment(item.url)) return
         if (media.any { it.url == item.url } || pending.any { it.item.url == item.url }) return
-        pending.add(Pending(item, ts))
+        pending.add(Pending(item.copy(headers = buildHeaders(item)), ts))
         if (pending.size > 200) pending.removeAt(0)
         pendingCount = pending.size
     }
 
     private fun promote(item: MediaItem) {
+        if (MediaSniffer.isStreamingFragment(item.url)) return
         pending.removeAll { it.item.url == item.url }
         pendingCount = pending.size
         addMedia(item)
@@ -650,20 +652,30 @@ class TabState(
         val h = item.headers
             .filterKeys { !it.equals("Range", true) && !it.equals("Accept-Encoding", true) && !it.equals("Host", true) }
             .toMutableMap()
-        CookieManager.getInstance().getCookie(item.url)?.let { h["Cookie"] = it }
-        if (h.keys.none { it.equals("Referer", true) } && address.isNotEmpty()) h["Referer"] = address
-        if (h.keys.none { it.equals("User-Agent", true) }) h["User-Agent"] = webView.settings.userAgentString
+        fun has(name: String) = h.keys.any { it.equals(name, true) }
+        val referer = h.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+            ?.takeIf { it.isNotBlank() } ?: address
+        if (!has("Referer") && referer.isNotBlank()) h["Referer"] = referer
+        if (!has("Origin")) {
+            Uri.parse(referer).let { uri ->
+                if (uri.scheme != null && uri.authority != null) h["Origin"] = "${uri.scheme}://${uri.authority}"
+            }
+        }
+        if (!has("Cookie")) CookieManager.getInstance().getCookie(item.url)?.let { h["Cookie"] = it }
+        if (!has("User-Agent")) h["User-Agent"] = webView.settings.userAgentString
         return h
     }
 
     private fun addMedia(item: MediaItem) {
+        if (MediaSniffer.isStreamingFragment(item.url)) return
         val existing = media.firstOrNull { it.url == item.url }
         media.removeAll { it.url == item.url }
-        media.add(0, if (existing == null) item else item.copy(
-            headers = existing.headers + item.headers,
-            name = item.name ?: existing.name,
-            resolution = item.resolution ?: existing.resolution,
-            language = item.language ?: existing.language
+        val captured = item.copy(headers = buildHeaders(item))
+        media.add(0, if (existing == null) captured else captured.copy(
+            headers = existing.headers + captured.headers,
+            name = captured.name ?: existing.name,
+            resolution = captured.resolution ?: existing.resolution,
+            language = captured.language ?: existing.language
         ))
         if (existing == null) probe(item)
     }

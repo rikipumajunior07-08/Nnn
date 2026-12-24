@@ -5,26 +5,19 @@ name: Build APK
 on:
   push:
     branches: [main, master]
-    tags: ['v*']
+    tags: ['latest']
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
   workflow_dispatch:
-    inputs:
-      jenis:
-        description: 'Jenis build'
-        type: choice
-        options: [keduanya, debug, release]
-        default: keduanya
 
 concurrency:
   group: build-apk-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 env:
-  JENIS: ${{ github.event.inputs.jenis || 'keduanya' }}
   GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
 
 jobs:
@@ -123,6 +116,14 @@ jobs:
         with:
           gradle-version: ${{ steps.det.outputs.gradle }}
 
+      - name: Siapkan Gradle Wrapper
+        run: |
+          set -euo pipefail
+          cd "${{ steps.det.outputs.dir }}"
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version "${{ steps.det.outputs.gradle }}"
+          fi
+
       - name: Keystore debug stabil (cache)
         uses: actions/cache@v4
         with:
@@ -157,18 +158,12 @@ jobs:
         run: |
           set -uo pipefail
           cd "${{ steps.det.outputs.dir }}"
-          CMD=gradle
-          if [ "${{ steps.det.outputs.gradle }}" = "wrapper" ]; then chmod +x gradlew; CMD=./gradlew; fi
-          case "$JENIS" in
-            debug) TASKS="assembleDebug" ;;
-            release) TASKS="assembleRelease" ;;
-            *) TASKS="assembleDebug assembleRelease" ;;
-          esac
+          chmod +x gradlew
           LOG="$GITHUB_WORKSPACE/build.log"
           : > "$LOG"
           STATUS=1
           for TRY in 1 2; do
-            $CMD $TASKS --stacktrace --console=plain 2>&1 | tee -a "$LOG"
+            ./gradlew assembleRelease --stacktrace --console=plain 2>&1 | tee -a "$LOG"
             STATUS=${PIPESTATUS[0]}
             [ "$STATUS" -eq 0 ] && break
             if [ "$TRY" -eq 1 ] && tail -n 400 "$LOG" | grep -qiE 'Could not (resolve|get|download)|Read timed out|Connection (reset|refused|timed out)|Premature end|Unable to tunnel|HTTP/1\.1 5[0-9][0-9]'; then
@@ -266,13 +261,15 @@ jobs:
             exit 1
           fi
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - name: Buat atau perbarui rilis latest
+        if: github.ref == 'refs/tags/latest'
+        uses: softprops/action-gh-release@v2
         with:
-          name: apk
-          path: dist/*.apk
-          retention-days: 30
-          if-no-files-found: error
+          tag_name: latest
+          files: MediaGrab/app/build/outputs/apk/release/*.apk
+          generate_release_notes: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
 
       - name: Upload mapping R8 (jika ada)
         uses: actions/upload-artifact@v4
@@ -290,24 +287,3 @@ jobs:
           path: build.log
           if-no-files-found: ignore
           retention-days: 7
-
-  rilis:
-    name: Rilis GitHub
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Unduh APK
-        uses: actions/download-artifact@v4
-        with:
-          name: apk
-          path: dist
-
-      - name: Buat rilis
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/*.apk
-          generate_release_notes: true
-          fail_on_unmatched_files: true

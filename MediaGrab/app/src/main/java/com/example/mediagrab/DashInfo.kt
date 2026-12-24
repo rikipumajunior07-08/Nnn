@@ -7,7 +7,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.xmlpull.v1.XmlPullParser
 import java.io.IOException
-import java.net.URI
 import kotlin.math.ceil
 
 data class DashRepresentation(
@@ -61,7 +60,7 @@ object DashInfo {
     }
 
     private fun resolve(base: String, value: String?): String =
-        value?.takeIf { it.isNotBlank() }?.let { URI(base).resolve(it).toString() } ?: base
+        value?.takeIf { it.isNotBlank() }?.let { resolveMediaUrl(base, it) } ?: base
 
     private fun durationSeconds(value: String?): Double {
         val parts = Regex(
@@ -199,7 +198,13 @@ object DashInfo {
     suspend fun load(url: String, headers: Map<String, String>): List<DashOption> = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url).apply { headers.forEach { (key, value) -> header(key, value) } }.build()
         client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw IOException("HTTP ${response.code}")
+            val contentType = response.body?.contentType()?.let { "${it.type}/${it.subtype}" }
+            if (response.code != 200 && response.code != 206) throw IOException("HTTP ${response.code} saat membaca manifest DASH")
+            if (contentType?.equals("text/html", true) == true ||
+                contentType?.equals("application/json", true) == true ||
+                contentType?.equals("text/json", true) == true) {
+                throw IOException("HTTP ${response.code} saat membaca manifest DASH: respons bukan manifest ($contentType)")
+            }
             parse(url, response.body?.string() ?: throw IOException("Manifest DASH kosong"))
         }
     }
