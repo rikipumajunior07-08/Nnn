@@ -17,7 +17,9 @@ class Prefs(ctx: Context) {
     var saveToGallery by mutableStateOf(sp.getBoolean("gallery", true)); private set
     /** URI pohon SAF folder unduhan pilihan pengguna; null = default (galeri). */
     var folderUri by mutableStateOf(sp.getString("folder", null)); private set
-    var connections by mutableIntStateOf(sp.getInt("conns", 4)); private set
+    /** 0 = otomatis, 1..16 = jumlah koneksi tetap. */
+    var connections by mutableIntStateOf(sp.getInt("conns", 0)); private set
+    var youtubeFeatures by mutableStateOf(sp.getBoolean("youtube_features", true)); private set
     /** Ukuran panel tab: 0 = kecil, 1 = sedang, 2 = besar */
     var tabSize by mutableIntStateOf(sp.getInt("tab_size", 0)); private set
     /** Jarak atas layar: 0 = otomatis, 1 = dikurangi setengah, 2 = tanpa jarak */
@@ -41,7 +43,11 @@ class Prefs(ctx: Context) {
     fun changeWifiOnly(v: Boolean) { wifiOnly = v; sp.edit().putBoolean("wifi", v).apply() }
     fun changeSaveToGallery(v: Boolean) { saveToGallery = v; sp.edit().putBoolean("gallery", v).apply() }
     fun changeFolder(v: String?) { folderUri = v; sp.edit().putString("folder", v).apply() }
-    fun changeConnections(v: Int) { connections = v.coerceIn(1, 16); sp.edit().putInt("conns", connections).apply() }
+    fun changeConnections(v: Int) { connections = v.coerceIn(0, 16); sp.edit().putInt("conns", connections).apply() }
+    fun changeYoutubeFeatures(v: Boolean) {
+        youtubeFeatures = v
+        sp.edit().putBoolean("youtube_features", v).apply()
+    }
     fun changeTabSize(v: Int) { tabSize = v.coerceIn(0, 2); sp.edit().putInt("tab_size", tabSize).apply() }
     fun changeTopSpace(v: Int) { topSpace = v.coerceIn(0, 2); sp.edit().putInt("top_space", topSpace).apply() }
     fun changeAccent(v: Int) { accent = v.coerceIn(0, 1); sp.edit().putInt("accent", accent).apply() }
