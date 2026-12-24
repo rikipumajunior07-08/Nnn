@@ -41,7 +41,7 @@ class Prefs(ctx: Context) {
     fun changeWifiOnly(v: Boolean) { wifiOnly = v; sp.edit().putBoolean("wifi", v).apply() }
     fun changeSaveToGallery(v: Boolean) { saveToGallery = v; sp.edit().putBoolean("gallery", v).apply() }
     fun changeFolder(v: String?) { folderUri = v; sp.edit().putString("folder", v).apply() }
-    fun changeConnections(v: Int) { connections = v.coerceIn(1, 8); sp.edit().putInt("conns", connections).apply() }
+    fun changeConnections(v: Int) { connections = v.coerceIn(1, 16); sp.edit().putInt("conns", connections).apply() }
     fun changeTabSize(v: Int) { tabSize = v.coerceIn(0, 2); sp.edit().putInt("tab_size", tabSize).apply() }
     fun changeTopSpace(v: Int) { topSpace = v.coerceIn(0, 2); sp.edit().putInt("top_space", topSpace).apply() }
     fun changeAccent(v: Int) { accent = v.coerceIn(0, 1); sp.edit().putInt("accent", accent).apply() }

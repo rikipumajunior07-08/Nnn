@@ -175,6 +175,7 @@ private fun App(prefs: Prefs, incoming: String?, onConsumed: () -> Unit) {
         when (tab) {
             0 -> BrowserScreen(browser, { tab = 1 }, { settingsFrom = 0; tab = 2 }, m)
             1 -> DownloadsScreen(
+                prefs, browser.current.title,
                 { tab = 0 }, { settingsFrom = 1; tab = 2 },
                 { u -> if (u != null) browser.load(u); tab = 0 },
                 m
