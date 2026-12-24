@@ -310,13 +310,6 @@ private fun CandidateRow(state: BrowserState, c: Candidate, onClick: () -> Unit)
             if (c.durationSec > 0) Text("Duration: ${fmtDur(c.durationSec)}", fontSize = 12.sp)
         }
 
-        @Composable
-        private fun BadgeText(text: String, color: Color) {
-            Text(
-                text, color = color, fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1,
-                modifier = Modifier.padding(top = 2.dp)
-            )
-        }
         Box {
             FlatIcon(Icons.Default.MoreVert, "Lainnya") { menu = true }
             DropdownMenu(menu, { menu = false }) {
@@ -327,6 +320,14 @@ private fun CandidateRow(state: BrowserState, c: Candidate, onClick: () -> Unit)
             }
         }
     }
+}
+
+@Composable
+private fun BadgeText(text: String, color: Color) {
+    Text(
+        text, color = color, fontSize = 9.sp, lineHeight = 10.sp, maxLines = 1,
+        modifier = Modifier.padding(top = 2.dp)
+    )
 }
 
 /** true bila server mendukung Range (unduhan bisa dilanjutkan); null bila tidak bisa dipastikan. */

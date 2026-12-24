@@ -37,9 +37,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 
-private val videoExt = setOf("mp4", "webm", "mkv", "ts")
-private val segLabels = listOf("Semua", "Aktif", "Selesai", "Galat", "Jeda")
-private val sortLabels = listOf("Terbaru", "Terlama", "Nama", "Ukuran")
+private val videoExt = setOf("mp4", "webm", "mkv", "ts", "avi", "mov", "m4v")
+private val audioExt = setOf("mp3", "m4a", "aac", "ogg", "wav", "flac")
+private val documentExt = setOf("zip", "rar", "7z", "tar", "gz", "xz", "pdf", "doc", "docx", "apk", "iso")
+private val segLabels = listOf("All", "Downloading", "Completed", "Videos", "Audio", "Documents")
+private val sortLabels = listOf("Terbaru", "Nama", "Ukuran", "Progres")
 
 private fun iconFor(name: String): ImageVector = when (name.substringAfterLast('.', "").lowercase()) {
     "mp4", "mkv", "webm", "ts", "avi", "mov" -> Icons.Default.Movie
@@ -74,11 +76,14 @@ private fun fmtElapsed(ms: Long): String {
     }
 }
 
+private fun fmtSpeed(bytesPerSecond: Long): String = "%.2f MB/s".format(bytesPerSecond / 1_000_000.0)
+
 private fun matches(f: Int, t: DownloadTask): Boolean = when (f) {
     1 -> t.state == DlState.RUNNING || t.state == DlState.QUEUED
     2 -> t.state == DlState.DONE
-    3 -> t.state == DlState.FAILED
-    4 -> t.state == DlState.PAUSED
+    3 -> t.name.substringAfterLast('.', "").lowercase() in videoExt
+    4 -> t.name.substringAfterLast('.', "").lowercase() in audioExt
+    5 -> t.name.substringAfterLast('.', "").lowercase() in documentExt
     else -> true
 }
 
@@ -105,8 +110,13 @@ internal fun infoText(t: DownloadTask): String {
     return when {
         t.hls && t.total > 0 -> "Bagian ${t.done} dari ${t.total}"
         t.total > 0 -> "${fmtSize(t.done)} / ${fmtSize(t.total)}" +
-            (if (t.state == DlState.RUNNING) " • ${fmtSize(t.speed)}/dtk" else "")
-        else -> fmtSize(t.done) + (if (t.state == DlState.RUNNING) " • ${fmtSize(t.speed)}/dtk" else "")
+            (if (t.state == DlState.RUNNING) " • ${fmtSpeed(t.speed)}" else "") +
+            (if (t.parts > 0) " • ${t.parts} parts" else "") +
+            (if (t.state == DlState.RUNNING && t.speed > 0) {
+                val etaMs = (((t.total - t.done).coerceAtLeast(0).toDouble() / t.speed) * 1000).toLong()
+                " • ETA ${fmtElapsed(etaMs)}"
+            } else "")
+        else -> fmtSize(t.done) + (if (t.state == DlState.RUNNING) " • ${fmtSpeed(t.speed)}" else "")
     }
 }
 
@@ -139,22 +149,24 @@ fun DownloadsScreen(
     var showSort by remember { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
     var showAdd by remember { mutableStateOf(false) }
+    var selectedTaskId by remember { mutableStateOf<Long?>(null) }
 
     val shown = tasks.filter { matches(filter, it) && (query.isBlank() || it.name.contains(query, true)) }
         .let { l ->
             when (sort) {
-                1 -> l.sortedBy { it.id }
-                2 -> l.sortedBy { it.name.lowercase() }
-                3 -> l.sortedByDescending { if (it.size > 0) it.size else it.total }
+                1 -> l.sortedBy { it.name.lowercase() }
+                2 -> l.sortedByDescending { if (it.size > 0) it.size else it.total }
+                3 -> l.sortedByDescending { percent(it) }
                 else -> l.sortedByDescending { it.id }
             }
         }
+    val selectedId = shown.firstOrNull { it.id == selectedTaskId }?.id ?: shown.firstOrNull()?.id
 
     val activeTasks = tasks.filter { it.state == DlState.RUNNING || it.state == DlState.QUEUED }
     val totalSpeed = activeTasks.sumOf { if (it.state == DlState.RUNNING) it.speed else 0L }
     val freeBytes = remember { runCatching { StatFs(Downloader.dir.path).availableBytes }.getOrDefault(0L) }
 
-    Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Column(modifier.fillMaxSize().background(Color(0xFF121212))) {
         // 1. Header besar + ringkasan
         Row(
             modifier = Modifier
@@ -170,15 +182,18 @@ fun DownloadsScreen(
                     fontSize = 24.sp
                 )
                 Text(
-                    text = "${activeTasks.size} aktif • ${fmtSize(totalSpeed)}/dtk" +
+                    text = "${activeTasks.size} aktif • ${fmtSpeed(totalSpeed)}" +
                         (if (freeBytes > 0) " • sisa ${fmtSize(freeBytes)}" else ""),
                     color = MaterialTheme.colorScheme.secondary,
                     fontSize = 11.5.sp
                 )
             }
-            IconButton(onClick = { showAdd = true }, modifier = Modifier.size(34.dp)) {
-                Icon(Icons.Default.Add, "Tambah URL", tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(20.dp))
-            }
+            SmallFloatingActionButton(
+                onClick = { showAdd = true },
+                modifier = Modifier.size(40.dp),
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary
+            ) { Icon(Icons.Default.Add, "Tambah URL", modifier = Modifier.size(22.dp)) }
             Box {
                 IconButton(onClick = { showSort = true }, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.AutoMirrored.Filled.Sort, "Urutkan", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
@@ -240,8 +255,8 @@ fun DownloadsScreen(
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = MaterialTheme.colorScheme.secondary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface
+                    focusedContainerColor = Color(0xFF1E1E1E),
+                    unfocusedContainerColor = Color(0xFF1E1E1E)
                 ),
                 modifier = Modifier.fillMaxWidth().height(50.dp)
             )
@@ -251,7 +266,8 @@ fun DownloadsScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(12.dp))
+                    .horizontalScroll(rememberScrollState())
+                    .background(Color(0xFF1E1E1E), RoundedCornerShape(12.dp))
                     .padding(3.dp)
             ) {
                 segLabels.forEachIndexed { i, label ->
@@ -259,7 +275,7 @@ fun DownloadsScreen(
                     val selected = filter == i
                     Box(
                         modifier = Modifier
-                            .weight(1f)
+                            .widthIn(min = 88.dp)
                             .clip(RoundedCornerShape(9.dp))
                             .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
                             .clickable { filter = i }
@@ -281,16 +297,33 @@ fun DownloadsScreen(
         FadeDivider()
 
         // 3. Daftar Kartu Unduhan
-        if (shown.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Text("Belum ada unduhan", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                contentPadding = PaddingValues(bottom = 8.dp)
-            ) {
-                items(shown, key = { it.id }) { t -> TaskRow(t, ctx, onRefreshInBrowser) }
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val wide = maxWidth >= 700.dp
+            Row(Modifier.fillMaxSize()) {
+                if (shown.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                        Text("Belum ada unduhan", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentPadding = PaddingValues(bottom = 8.dp)
+                    ) {
+                        items(shown, key = { it.id }) { t ->
+                            TaskRow(
+                                t, ctx, onRefreshInBrowser, wide,
+                                selected = selectedId == t.id,
+                                onSelect = { selectedTaskId = t.id }
+                            )
+                        }
+                    }
+                }
+                if (wide) {
+                    val selected = shown.firstOrNull { it.id == selectedId }
+                    selected?.let {
+                        InspectorPanel(it, Modifier.width((maxWidth * 0.38f).coerceIn(280.dp, 420.dp)))
+                    }
+                }
             }
         }
 
@@ -310,16 +343,25 @@ fun DownloadsScreen(
 }
 
 @Composable
-private fun TaskRow(t: DownloadTask, ctx: Context, onRefreshInBrowser: (String?) -> Unit) {
+private fun TaskRow(
+    t: DownloadTask,
+    ctx: Context,
+    onRefreshInBrowser: (String?) -> Unit,
+    wide: Boolean,
+    selected: Boolean,
+    onSelect: () -> Unit
+) {
     var menu by remember { mutableStateOf(false) }
     var showRefresh by remember { mutableStateOf(false) }
     var showRetry by remember { mutableStateOf(false) }
     var showLoc by remember { mutableStateOf(false) }
+    var showDetails by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
+    var showDelete by remember { mutableStateOf(false) }
 
     val done = t.state == DlState.DONE
     val failed = t.state == DlState.FAILED
     val canResume = t.url.isNotEmpty() && t.error?.contains("belum didukung") != true
-    val retryable = failed && canResume
     val now = System.currentTimeMillis()
     val elapsed = when {
         t.started <= 0L -> 0L
@@ -330,8 +372,11 @@ private fun TaskRow(t: DownloadTask, ctx: Context, onRefreshInBrowser: (String?)
     Column(
         Modifier
             .fillMaxWidth()
-            .clickable(enabled = done || retryable) {
-                if (done) play(ctx, t) else showRetry = true
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else Color(0xFF1E1E1E))
+            .clickable {
+                if (wide) onSelect() else showDetails = true
             }
     ) {
         Row(
@@ -450,6 +495,13 @@ private fun TaskRow(t: DownloadTask, ctx: Context, onRefreshInBrowser: (String?)
                             )
                             DropdownMenuItem(text = { Text("Perbarui link") }, onClick = { menu = false; showRefresh = true })
                         }
+                        DropdownMenuItem(text = { Text("Details / Inspector") }, onClick = {
+                            menu = false
+                            onSelect()
+                            showDetails = !wide
+                        })
+                        DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; showRename = true })
+                        DropdownMenuItem(text = { Text("Share") }, onClick = { menu = false; shareDownload(ctx, t) })
                         DropdownMenuItem(text = { Text("Lokasi folder") }, onClick = { menu = false; showLoc = true })
                         if (t.url.isNotEmpty()) {
                             DropdownMenuItem(text = { Text("Salin tautan") }, onClick = {
@@ -459,8 +511,8 @@ private fun TaskRow(t: DownloadTask, ctx: Context, onRefreshInBrowser: (String?)
                             })
                         }
                         DropdownMenuItem(
-                            text = { Text(if (done && t.publicUri != null) "Bersihkan dari daftar" else "Hapus") },
-                            onClick = { menu = false; Downloader.remove(t.id) }
+                            text = { Text("Delete") },
+                            onClick = { menu = false; showDelete = true }
                         )
                     }
                 }
@@ -469,6 +521,16 @@ private fun TaskRow(t: DownloadTask, ctx: Context, onRefreshInBrowser: (String?)
     }
 
     if (showRefresh) RefreshDialog(t, onRefreshInBrowser) { showRefresh = false }
+    if (showDetails) {
+        AlertDialog(
+            onDismissRequest = { showDetails = false },
+            title = { Text("Download Inspector") },
+            text = { InspectorDetails(t, ctx) },
+            confirmButton = { TextButton({ showDetails = false }) { Text("Tutup") } }
+        )
+    }
+    if (showRename) RenameDialog(t, onClose = { showRename = false })
+    if (showDelete) DeleteDialog(t, onClose = { showDelete = false })
 
     if (showRetry) {
         AlertDialog(
@@ -497,6 +559,106 @@ private fun TaskRow(t: DownloadTask, ctx: Context, onRefreshInBrowser: (String?)
             confirmButton = { TextButton({ showLoc = false }) { Text("Tutup") } }
         )
     }
+}
+
+private fun shareDownload(ctx: Context, t: DownloadTask) {
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        if (t.publicUri != null || t.file.exists()) {
+            val uri = t.publicUri?.let(Uri::parse)
+                ?: FileProvider.getUriForFile(ctx, "${ctx.packageName}.files", t.file)
+            type = mimeOf(t.name)
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } else {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, t.url)
+        }
+    }
+    ctx.startActivity(Intent.createChooser(intent, "Share download"))
+}
+
+@Composable
+private fun InspectorPanel(t: DownloadTask, modifier: Modifier = Modifier) {
+    Column(
+        modifier.fillMaxHeight()
+            .background(Color(0xFF1E1E1E), RoundedCornerShape(14.dp))
+            .padding(16.dp)
+    ) {
+        Text("Download Inspector", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Spacer(Modifier.height(12.dp))
+        InspectorDetails(t, LocalContext.current)
+    }
+}
+
+@Composable
+private fun InspectorDetails(t: DownloadTask, ctx: Context) {
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+        Text(t.name, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        Text("URL", color = MaterialTheme.colorScheme.secondary, fontSize = 12.sp)
+        Text(t.url.ifEmpty { "—" }, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(8.dp))
+        Text("Lokasi: ${Folders.locationOf(t)}", fontSize = 12.sp)
+        Text("Progress: ${fmtSize(t.done)} / ${if (t.total > 0) fmtSize(t.total) else "?"}", fontSize = 12.sp)
+        Text("Parts / threads: ${t.parts.takeIf { it > 0 } ?: "Belum diketahui"}", fontSize = 12.sp)
+        Text("Status: ${statusLabel(t)}${t.error?.let { " • $it" } ?: ""}", fontSize = 12.sp)
+        if (t.url.isNotEmpty()) {
+            TextButton(onClick = {
+                ctx.getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("url", t.url))
+            }) { Text("Copy URL") }
+        }
+    }
+}
+
+@Composable
+private fun RenameDialog(t: DownloadTask, onClose: () -> Unit) {
+    var name by remember(t.id) { mutableStateOf(t.name) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Rename download") },
+        text = {
+            Column {
+                OutlinedTextField(name, { name = it; error = null }, label = { Text("Nama berkas") }, singleLine = true)
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val result = Downloader.rename(t.id, name)
+                if (result == null) onClose() else error = result
+            }) { Text("Simpan") }
+        },
+        dismissButton = { TextButton(onClose) { Text("Batal") } }
+    )
+}
+
+@Composable
+private fun DeleteDialog(t: DownloadTask, onClose: () -> Unit) {
+    var deleteFile by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Delete download?") },
+        text = {
+            Column {
+                Text("Hapus ${t.name} dari daftar unduhan?")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = deleteFile, onCheckedChange = { deleteFile = it })
+                    Text("Hapus juga file fisik")
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val result = Downloader.remove(t.id, deleteFile)
+                if (result == null) onClose() else error = result
+            }) { Text("Hapus") }
+        },
+        dismissButton = { TextButton(onClose) { Text("Batal") } }
+    )
 }
 
 @Composable
