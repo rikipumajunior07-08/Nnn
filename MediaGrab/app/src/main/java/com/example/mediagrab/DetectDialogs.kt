@@ -4,6 +4,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.StatFs
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -53,7 +54,8 @@ data class Candidate(
     val size: Long,
     val segments: Int,
     val durationSec: Double,
-    val loading: Boolean = false
+    val loading: Boolean = false,
+    val refreshMatch: Boolean = false
 )
 
 fun fmtSize(b: Long): String = when {
@@ -82,6 +84,10 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
         val isSubtitle = extension in subtitleTypes
         val fileSize = state.sizes[m.url] ?: 0L
         val fileName = (m.name ?: Uri.parse(m.url).lastPathSegment).orEmpty()
+        if (MediaSniffer.isStreamingFragment(m.url)) continue
+        if (!isSubtitle && extension !in setOf("m3u8", "mpd") &&
+            MediaSniffer.isStreamingCdn(m.url) &&
+            (state.probed[m.url] != true || fileSize < 1_048_576L)) continue
         if (!isSubtitle && (fileName.equals("init.mp4", true) || (fileSize in 1 until 5_000))) continue
         if (m.type == "m3u8") {
             val opts = state.variants[m.url]
@@ -96,7 +102,8 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
                             url = o.url,
                             audioUrl = o.audioUrl,
                             mediaKind = o.mediaKind,
-                            videoUrl = o.videoUrl
+                            videoUrl = o.videoUrl,
+                            totalParts = o.segments
                         ),
                         when (o.mediaKind) {
                             HlsMediaKind.VIDEO -> "HLS"
@@ -120,7 +127,8 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
                         dashAudioId = option.audio?.id ?: "",
                         resolution = if (option.video.width > 0 && option.video.height > 0)
                             "${option.video.width}x${option.video.height}" else null,
-                        language = option.audio?.language ?: option.video.language
+                        language = option.audio?.language ?: option.video.language,
+                        totalParts = option.video.segments.size + (option.audio?.segments?.size ?: 0)
                     )
                     out.add(Candidate(
                         "${n++}|${item.url}|${item.dashVideoId}|${item.dashAudioId}",
@@ -137,6 +145,38 @@ internal fun buildCandidates(state: BrowserState): List<Candidate> {
         }
     }
     return out
+}
+
+internal fun rankRefreshCandidates(candidates: List<Candidate>, task: DownloadTask?): List<Candidate> {
+    if (task == null || candidates.isEmpty()) return candidates
+    val oldType = when {
+        task.hls -> "m3u8"
+        task.dash -> "mpd"
+        else -> MediaSniffer.match(task.url) ?: task.name.substringAfterLast('.', "").lowercase()
+    }
+    val oldSize = task.size.takeIf { it > 0 } ?: task.total.takeIf { it > 0 } ?: 0L
+    val scored = candidates.mapIndexed { index, candidate ->
+        var score = 0
+        if (!task.resolution.isNullOrBlank() &&
+            task.resolution.equals(candidate.resolution, ignoreCase = true)) score += 8
+        if (oldType.isNotBlank() && oldType == candidate.item.type.lowercase()) score += 4
+        if (oldSize > 0 && candidate.size > 0) {
+            val ratio = maxOf(oldSize, candidate.size).toDouble() / minOf(oldSize, candidate.size)
+            score += when {
+                ratio <= 1.15 -> 3
+                ratio <= 1.5 -> 2
+                ratio <= 2.5 -> 1
+                else -> 0
+            }
+        }
+        Triple(candidate, score, index)
+    }
+    val best = scored.maxWithOrNull(compareBy<Triple<Candidate, Int, Int>> { it.second }.thenBy { -it.third })
+        ?.takeIf { it.second > 0 }?.first ?: return candidates
+    return scored.sortedWith(
+        compareByDescending<Triple<Candidate, Int, Int>> { it.first.key == best.key }
+            .thenBy { it.third }
+    ).map { it.first.copy(refreshMatch = it.first.key == best.key) }
 }
 
 private val Orange = Color(0xFFE8A23D)
@@ -195,16 +235,20 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
             else -> subtitle
         }
     }
+    val targetTask = tg?.let { id -> Downloader.tasks.value.firstOrNull { it.id == id } }
+    val ranked = rankRefreshCandidates(filtered, targetTask)
     val list = when (sort) {
-        0 -> filtered.sortedWith(
-            compareByDescending<Candidate> { it.resolution?.substringAfter('x')?.toIntOrNull() ?: 0 }
+        0 -> ranked.sortedWith(
+            compareByDescending<Candidate> { it.refreshMatch }
+                .thenByDescending { it.resolution?.substringAfter('x')?.toIntOrNull() ?: 0 }
                 .thenByDescending { it.resolution?.substringBefore('x')?.toIntOrNull() ?: 0 }
                 .thenBy { it.key.substringBefore('|').toIntOrNull() ?: Int.MAX_VALUE }
         )
-        1 -> filtered.sortedByDescending { it.size }
-        2 -> filtered.sortedByDescending { it.durationSec }
-        3 -> filtered.sortedBy { baseName(state.webView.title, it.item.url).lowercase() }
-        else -> filtered
+        1 -> ranked.sortedWith(compareByDescending<Candidate> { it.refreshMatch }.thenByDescending { it.size })
+        2 -> ranked.sortedWith(compareByDescending<Candidate> { it.refreshMatch }.thenByDescending { it.durationSec })
+        3 -> ranked.sortedWith(compareByDescending<Candidate> { it.refreshMatch }
+            .thenBy { baseName(state.webView.title, it.item.url).lowercase() })
+        else -> ranked
     }
     val line = MaterialTheme.colorScheme.outline
     val dim = MaterialTheme.colorScheme.onSurfaceVariant
@@ -239,6 +283,12 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
                         else "Ketuk sebuah berkas untuk membuka pengaturan unduhan",
                         fontSize = 12.sp, color = dim
                     )
+                    if (tg != null) {
+                        Text(
+                            "Mode Perbarui Link: Pilih file bertanda ✓ COCOK",
+                            color = Color(0xFFFFC107), fontSize = 12.sp, fontWeight = FontWeight.Bold
+                        )
+                    }
                     refreshMsg?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }
                 }
                 HorizontalDivider(color = line)
@@ -278,7 +328,7 @@ fun DetectedDialog(state: BrowserState, onClose: () -> Unit) {
                     Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    if (tg != null) FooterButton("BATAL PERBARUI") { Downloader.refreshTarget.value = null; refreshMsg = null }
+                    if (tg != null) FooterButton("BATAL PERBARUI") { Downloader.setRefreshTarget(null); refreshMsg = null }
                     else FooterButton("RESET") { state.clearMedia(); selectedKeys = emptySet() }
                     if (tg == null) FooterButton(if (multiSelect) "BATAL PILIH" else "MULTI-SELECT") {
                         multiSelect = !multiSelect
@@ -330,7 +380,9 @@ private fun CandidateRow(
     val name = "${baseName(state.webView.title, c.item.url)}.${extOf(c.item, state.prefs.convertMp4)}"
 
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = !c.loading, onClick = onClick)
+        Modifier.fillMaxWidth()
+            .then(if (c.refreshMatch) Modifier.border(1.dp, Color(0xFFFFC107), RoundedCornerShape(6.dp)) else Modifier)
+            .clickable(enabled = !c.loading, onClick = onClick)
             .padding(start = 18.dp, end = 4.dp, top = 12.dp, bottom = 12.dp)
     ) {
         if (multiSelect) {
@@ -355,6 +407,7 @@ private fun CandidateRow(
                 c.item.name ?: name, fontSize = 13.sp, fontWeight = FontWeight.Medium,
                 maxLines = 2, overflow = TextOverflow.Ellipsis
             )
+            if (c.refreshMatch) BadgeText("✓ COCOK", Color(0xFFFFC107))
             if (c.loading) Text("Memeriksa kualitas…", fontSize = 13.sp, color = dim)
             if ((audio || subtitle) && c.lang != null) Text("Language: ${if (c.lang == "original") "(original)" else c.lang}", fontSize = 12.sp)
             c.resolution?.let { Text("Resolution: $it", fontSize = 12.sp) }

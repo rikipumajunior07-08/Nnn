@@ -326,7 +326,7 @@ fun BrowserScreen(
         }
         }
 
-        FloatingDownloads(state, showMedia, { showMedia = false; Downloader.refreshTarget.value = null }) { onOpenDownloads() }
+        FloatingDownloads(state, showMedia, { showMedia = false; Downloader.setRefreshTarget(null) }) { onOpenDownloads() }
         if (showTabs) TabPanel(state) { showTabs = false }
     }
 

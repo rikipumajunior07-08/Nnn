@@ -124,7 +124,8 @@ fun FloatingDownloads(
                     }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(Brush.horizontalGradient(listOf(Color.Transparent, cs.primary, Color.Transparent))))
 
-                    val cands = buildCandidates(state)
+                    val targetTask = tg?.let { id -> tasks.firstOrNull { it.id == id } }
+                    val cands = rankRefreshCandidates(buildCandidates(state), targetTask)
                     val activeCount = tasks.count { it.state == DlState.RUNNING || it.state == DlState.QUEUED }
 
                     // Tab segmen
@@ -145,6 +146,13 @@ fun FloatingDownloads(
                                 )
                             }
                         }
+                    }
+                    if (tg != null) {
+                        Text(
+                            "Mode Perbarui Link: Pilih file bertanda ✓ COCOK",
+                            color = Color(0xFFFFC107), fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 10.dp)
+                        )
                     }
                     msg?.let { Text(it, fontSize = 11.sp, color = cs.error, modifier = Modifier.padding(horizontal = 10.dp)) }
 
@@ -196,6 +204,13 @@ fun FloatingDownloads(
                                 fontSize = 10.sp, color = cs.onSurfaceVariant, modifier = Modifier.weight(1f),
                                 maxLines = 1, overflow = TextOverflow.Ellipsis
                             )
+                            if (tab == 0) {
+                                Text(
+                                    "RESET", fontSize = 10.sp, color = cs.error, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.clickable { state.clearMedia(); msg = null }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                            }
                             Text(
                                 "Semua unduhan →", fontSize = 11.sp, color = cs.primary, fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.clickable { onClose(); onOpenAll() }
@@ -236,7 +251,9 @@ private fun DetectedRow(state: BrowserState, c: Candidate, refresh: Boolean, onC
     }.joinToString(" • ")
     var menu by remember { mutableStateOf(false) }
     Row(
-        Modifier.fillMaxWidth().clickable(enabled = !c.loading, onClick = onClick)
+        Modifier.fillMaxWidth()
+            .then(if (c.refreshMatch) Modifier.border(1.dp, Color(0xFFFFC107), RoundedCornerShape(6.dp)) else Modifier)
+            .clickable(enabled = !c.loading, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -253,6 +270,13 @@ private fun DetectedRow(state: BrowserState, c: Candidate, refresh: Boolean, onC
         Spacer(Modifier.width(8.dp))
         Column(Modifier.weight(1f)) {
             Text(name, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (c.refreshMatch) {
+                Text(
+                    "✓ COCOK", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = Color(0xFF3B2A00),
+                    modifier = Modifier.background(Color(0xFFFFC107), RoundedCornerShape(4.dp))
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                )
+            }
             Text(
                 if (c.loading) "Memeriksa kualitas…" else sub,
                 fontSize = 10.sp, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis

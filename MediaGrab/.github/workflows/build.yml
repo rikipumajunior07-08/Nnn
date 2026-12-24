@@ -1,8 +1,12 @@
-name: build
+name: Build MediaGrab Release
 
 on:
   push:
+    tags: [latest]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -22,38 +26,24 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Find Project & Build Debug APK
+      - name: Generate Gradle Wrapper
         run: |
-          set -o pipefail
-          SETTINGS=$(find . -maxdepth 3 -name 'settings.gradle*' -not -path './.git/*' | head -n1)
-          if [ -z "$SETTINGS" ]; then echo "settings.gradle tidak ditemukan"; exit 1; fi
-          cd "$(dirname "$SETTINGS")"
-          gradle :app:assembleDebug --stacktrace --console=plain 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version 8.9
+          fi
 
-      - name: Ringkasan error
-        if: failure()
+      - name: Build Release APK
         run: |
-          {
-            echo "## Error build"
-            echo '```'
-            if grep -q '^e: ' build.log; then
-              grep '^e: ' build.log | sed 's#file://##' | head -n 40
-            else
-              sed -n '/What went wrong/,/\* Try/p' build.log | head -n 40
-            fi
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleRelease --stacktrace --console=plain
 
-      - name: Upload APK Artifact
-        if: success()
-        uses: actions/upload-artifact@v4
+      - name: Create or update latest release
+        if: github.ref == 'refs/tags/latest'
+        uses: softprops/action-gh-release@v2
         with:
-          name: app-debug
-          path: '**/build/outputs/apk/debug/*.apk'
-
-      - name: Upload log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log
-          path: build.log
+          tag_name: latest
+          files: app/build/outputs/apk/release/*.apk
+          generate_release_notes: true
+          overwrite_files: true
+          fail_on_unmatched_files: true
