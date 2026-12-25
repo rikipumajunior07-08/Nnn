@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -128,6 +129,38 @@ private fun statusLabel(t: DownloadTask): String = when (t.state) {
     DlState.PAUSED -> "Dijeda"
     DlState.DONE -> "Selesai"
     DlState.FAILED -> "Galat"
+}
+
+private fun compactStatus(t: DownloadTask): String = when {
+    t.state == DlState.DONE -> "Completed"
+    t.state == DlState.FAILED -> "Error"
+    t.state == DlState.PAUSED -> "Paused"
+    t.state == DlState.QUEUED -> "Queued"
+    (t.hls || t.dash) && t.total > 0 && t.done >= t.total -> "Muxing..."
+    else -> "Downloading"
+}
+
+private fun fmtRowSize(bytes: Long): String = when {
+    bytes >= 1_000_000_000 -> "%.1fGB".format(bytes / 1e9)
+    bytes >= 1_000_000 -> "%.2fMB".format(bytes / 1e6)
+    bytes >= 1_000 -> "%.0fKB".format(bytes / 1e3)
+    else -> "${bytes}B"
+}
+
+private fun compactProgress(t: DownloadTask): String {
+    val value = if (t.state == DlState.DONE) 100 else percent(t)
+    if (t.state == DlState.DONE) {
+        return "$value% | ${fmtRowSize(t.size.takeIf { it > 0 } ?: t.done)}"
+    }
+    val downloadedBytes = if (t.hls || t.dash) t.downloadedBytes else t.done
+    return if (t.hls || t.dash) {
+        val totalParts = t.totalParts.takeIf { it > 0 } ?: t.total.toInt().takeIf { it > 0 }
+        "$value% | ${fmtRowSize(downloadedBytes)}" +
+            (totalParts?.let { " - Part ${t.done.coerceAtMost(it.toLong())} of $it" } ?: "")
+    } else {
+        "$value% | ${fmtRowSize(t.done)}" +
+            (if (t.total > 0) " / ${fmtRowSize(t.total)}" else "")
+    }
 }
 
 private fun play(ctx: Context, t: DownloadTask) {
@@ -373,155 +406,164 @@ private fun TaskRow(
         else -> now - t.started
     }
 
+    val resumable = t.hls || t.dash || t.threads > 1 || t.parts > 1
+    val progress = if (done) 1f else if (t.total > 0) {
+        (t.done.toFloat() / t.total).coerceIn(0f, 1f)
+    } else 0f
+    val active = t.state == DlState.RUNNING || t.state == DlState.QUEUED
+    val progressColor = when {
+        done -> Color(0xFF6CCB5F)
+        failed -> MaterialTheme.colorScheme.error
+        else -> Color(0xFFFFC107)
+    }
+
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 3.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else Color(0xFF1E1E1E))
-            .clickable {
-                if (wide) onSelect() else showDetails = true
-            }
+            .background(if (selected) Color(0xFF1E1E1E) else Color.Transparent)
+            .clickable { if (wide) onSelect() else showDetails = true }
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
-        Row(
-            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 9.dp, bottom = 9.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(36.dp).border(1.dp, Color(0xFF454545), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
                 Image(
                     painter = painterResource(fileIconRes(t.name)),
                     contentDescription = null,
-                    modifier = Modifier.size(40.dp)
+                    modifier = Modifier.size(25.dp)
                 )
                 if (fileIconRes(t.name) == R.drawable.ic_file_doc) {
                     Text(
                         text = extBadgeFor(t.name),
                         color = Color.White,
-                        fontSize = 7.sp,
+                        fontSize = 6.sp,
                         fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 5.dp)
                     )
                 }
             }
-
             Spacer(Modifier.width(10.dp))
 
             Column(Modifier.weight(1f)) {
-                Text(
-                    text = t.name,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 13.sp
-                )
-                Text(
-                    text = infoText(t),
-                    maxLines = if (failed) 3 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontSize = 11.sp
-                )
-                if (!done && t.total > 0) {
-                    Spacer(Modifier.height(6.dp))
-                    if (failed) LinearProgressIndicator(
-                        progress = { (t.done.toFloat() / t.total).coerceIn(0f, 1f) },
-                        color = MaterialTheme.colorScheme.error,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp))
-                    ) else StripedProgress(
-                        (t.done.toFloat() / t.total).coerceIn(0f, 1f),
-                        animate = t.state == DlState.RUNNING
-                    )
-                } else if (t.state == DlState.RUNNING) {
-                    Spacer(Modifier.height(6.dp))
-                    LinearProgressIndicator(
-                        color = MaterialTheme.colorScheme.secondary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(2.dp))
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(6.dp))
-
-            Column(horizontalAlignment = Alignment.End) {
-                if (done) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = "Selesai", tint = Color(0xFF6CCB5F), modifier = Modifier.size(18.dp))
-                } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = if (failed) statusLabel(t) else "${percent(t)}%",
-                        color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        text = t.name,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (resumable) "(Resume: Yes)" else "(Resume: No)",
+                        color = if (resumable) Color(0xFF6CCB5F) else Color(0xFF9E9E9E),
+                        fontSize = 9.sp,
+                        maxLines = 1
                     )
                 }
-                if (elapsed > 0) {
-                    Text(fmtElapsed(elapsed), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-
-            // Aksi cepat: putar / jeda / lanjut / coba lagi
-            if (done) {
-                IconButton(onClick = { play(ctx, t) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.PlayArrow, "Putar", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(20.dp))
-                }
-            } else if (canResume) {
-                val running = t.state == DlState.RUNNING || t.state == DlState.QUEUED
-                IconButton(
-                    onClick = { if (running) Downloader.pause(t.id) else Downloader.resume(t.id) },
-                    modifier = Modifier.size(32.dp)
-                ) {
-                    Icon(
-                        imageVector = if (running) Icons.Default.Pause else if (failed) Icons.Default.Refresh else Icons.Default.PlayArrow,
-                        contentDescription = if (running) "Jeda" else if (failed) "Coba lagi" else "Lanjut",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(20.dp)
+                Spacer(Modifier.height(5.dp))
+                if (t.state == DlState.RUNNING && t.total <= 0L) {
+                    LinearProgressIndicator(
+                        color = progressColor,
+                        trackColor = Color(0xFF333333),
+                        modifier = Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(2.dp))
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { progress },
+                        color = progressColor,
+                        trackColor = Color(0xFF333333),
+                        modifier = Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(2.dp))
                     )
                 }
-            }
-
-                Box {
-                    IconButton(onClick = { menu = true }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.MoreVert, "Lainnya", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.height(5.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = compactProgress(t),
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 9.sp
+                    )
+                    Text(
+                        text = compactStatus(t),
+                        color = when {
+                            failed -> MaterialTheme.colorScheme.error
+                            done -> Color(0xFF6CCB5F)
+                            else -> MaterialTheme.colorScheme.secondary
+                        },
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    if (elapsed > 0L) {
+                        Spacer(Modifier.width(6.dp))
+                        Text(fmtElapsed(elapsed), fontSize = 9.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        if (done) {
-                            DropdownMenuItem(text = { Text("Putar") }, onClick = { menu = false; play(ctx, t) })
-                            if (t.name.substringAfterLast('.').lowercase() in videoExt) {
-                                DropdownMenuItem(text = { Text("Ambil audio") }, onClick = { menu = false; Downloader.extractAudio(t.id) })
-                            }
-                        }
-                        if (!done && canResume && t.state != DlState.RUNNING && t.state != DlState.QUEUED) {
-                            DropdownMenuItem(
-                                text = { Text(if (failed) "Coba lagi (lanjutkan)" else "Lanjut") },
-                                onClick = { menu = false; Downloader.resume(t.id) }
+                    if (!done && !failed && canResume) {
+                        val actionColor = if (active) Color(0xFFFFC107) else Color(0xFF6CCB5F)
+                        IconButton(
+                            onClick = { if (active) Downloader.pause(t.id) else Downloader.resume(t.id) },
+                            modifier = Modifier.size(25.dp).border(1.dp, actionColor, CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = if (active) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (active) "Jeda" else "Lanjut",
+                                tint = actionColor,
+                                modifier = Modifier.size(15.dp)
                             )
-                            DropdownMenuItem(text = { Text("Perbarui link") }, onClick = { menu = false; showRefresh = true })
                         }
-                        DropdownMenuItem(text = { Text("Details / Inspector") }, onClick = {
-                            menu = false
-                            onSelect()
-                            showDetails = !wide
-                        })
-                        DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; showRename = true })
-                        DropdownMenuItem(text = { Text("Share") }, onClick = { menu = false; shareDownload(ctx, t) })
-                        DropdownMenuItem(text = { Text("Lokasi folder") }, onClick = { menu = false; showLoc = true })
-                        if (t.url.isNotEmpty()) {
-                            DropdownMenuItem(text = { Text("Salin tautan") }, onClick = {
+                    }
+                    Box {
+                        IconButton(onClick = { menu = true }, modifier = Modifier.size(25.dp)) {
+                            Icon(Icons.Default.MoreVert, "Lainnya", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                        }
+                        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            if (done) {
+                                DropdownMenuItem(text = { Text("Putar") }, onClick = { menu = false; play(ctx, t) })
+                                if (t.name.substringAfterLast('.').lowercase() in videoExt) {
+                                    DropdownMenuItem(text = { Text("Ambil audio") }, onClick = { menu = false; Downloader.extractAudio(t.id) })
+                                }
+                            }
+                            if (!done && canResume && !active) {
+                                DropdownMenuItem(
+                                    text = { Text(if (failed) "Coba lagi (lanjutkan)" else "Lanjut") },
+                                    onClick = { menu = false; Downloader.resume(t.id) }
+                                )
+                                if (!failed) {
+                                    DropdownMenuItem(text = { Text("Perbarui link") }, onClick = { menu = false; showRefresh = true })
+                                }
+                            }
+                            DropdownMenuItem(text = { Text("Details / Inspector") }, onClick = {
                                 menu = false
-                                ctx.getSystemService(ClipboardManager::class.java)
-                                    ?.setPrimaryClip(ClipData.newPlainText("url", t.url))
+                                onSelect()
+                                showDetails = !wide
                             })
+                            DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; showRename = true })
+                            DropdownMenuItem(text = { Text("Share") }, onClick = { menu = false; shareDownload(ctx, t) })
+                            DropdownMenuItem(text = { Text("Lokasi folder") }, onClick = { menu = false; showLoc = true })
+                            if (t.url.isNotEmpty()) {
+                                DropdownMenuItem(text = { Text("Salin tautan") }, onClick = {
+                                    menu = false
+                                    ctx.getSystemService(ClipboardManager::class.java)
+                                        ?.setPrimaryClip(ClipData.newPlainText("url", t.url))
+                                })
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Delete") },
+                                onClick = { menu = false; showDelete = true }
+                            )
                         }
-                        DropdownMenuItem(
-                            text = { Text("Delete") },
-                            onClick = { menu = false; showDelete = true }
-                        )
                     }
                 }
+            }
         }
-        FadeDivider()
+        HorizontalDivider(color = Color(0xFF303030), thickness = 0.5.dp)
     }
 
     if (showRefresh) RefreshDialog(t, onRefreshInBrowser) { showRefresh = false }
