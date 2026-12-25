@@ -3,6 +3,7 @@ package com.example.mediagrab
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -22,6 +23,56 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 fun desktopWidthLabel(w: Int): String = if (w > 0) "$w px" else "otomatis"
+
+@Composable
+fun MediaGrabRail(
+    active: String,
+    onBrowser: () -> Unit,
+    onDownloads: () -> Unit,
+    onAddLink: () -> Unit,
+    onSettings: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val width = if (expanded) 132.dp else 48.dp
+    Column(
+        Modifier.width(width).fillMaxHeight().background(Color(0xFF0E0E10)).padding(horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        IconButton({ expanded = !expanded }, Modifier.size(40.dp)) {
+            Icon(Icons.Default.Menu, "Expand navigation", tint = Color(0xFFFFC107), modifier = Modifier.size(19.dp))
+        }
+        RailAction("Browser", Icons.Default.Language, active == "Browser", expanded, onBrowser)
+        RailAction("Downloads", Icons.Default.Download, active == "Downloads", expanded, onDownloads)
+        RailAction("Add Link", Icons.Default.Add, false, expanded, onAddLink)
+        Spacer(Modifier.weight(1f))
+        RailAction("Settings", Icons.Default.Settings, active == "Settings", expanded, onSettings)
+        Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun RailAction(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    expanded: Boolean,
+    onClick: () -> Unit
+) {
+    val gold = Color(0xFFFFC107)
+    Row(
+        Modifier.fillMaxWidth().height(42.dp)
+            .then(if (selected) Modifier.background(gold.copy(alpha = 0.13f), RoundedCornerShape(10.dp)) else Modifier)
+            .clickable(onClick = onClick).padding(horizontal = if (expanded) 10.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center
+    ) {
+        Icon(icon, label, Modifier.size(20.dp), tint = if (selected) gold else Color(0xFF9A9AA0))
+        if (expanded) {
+            Spacer(Modifier.width(10.dp))
+            Text(label, fontSize = 11.sp, color = if (selected) gold else Color(0xFFB4B4BA), maxLines = 1)
+        }
+    }
+}
 
 /** Kontrol zoom melayang untuk mode desktop: perkecil, persen, perbesar, atur ulang. */
 @Composable

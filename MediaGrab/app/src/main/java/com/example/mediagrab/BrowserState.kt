@@ -134,10 +134,73 @@ private const val PLAY_JS = """
     if(isFinite(e.duration)&&e.duration>0&&e.duration<10) return;
     if(e.tagName==='VIDEO'){ var r=e.getBoundingClientRect(); if(r.width<180||r.height<100) return; }
     if(e.muted&&e.autoplay) return;
+    if(window.MG&&MG.backgroundOn()&&!e.__mgBgPlaying){e.__mgBgPlaying=1;MG.mediaStarted();}
     var u=e.currentSrc||e.src||'';
     MG.playing(JSON.stringify({url:u,kind:e.tagName==='AUDIO'?'audio':'video',
       start:e.__mgLs||0,referrer:document.referrer||''}));
   },true);
+  ['pause','ended','emptied'].forEach(function(n){document.addEventListener(n,function(ev){
+    var e=ev.target;
+    if(e&&e.__mgBgPlaying){e.__mgBgPlaying=0;if(window.MG)MG.mediaStopped();}
+  },true);});
+  window.addEventListener('pagehide',function(){
+    document.querySelectorAll('video,audio').forEach(function(e){
+      if(e.__mgBgPlaying){e.__mgBgPlaying=0;if(window.MG)MG.mediaStopped();}
+    });
+  });
+})();
+"""
+
+private const val YOUTUBE_MEDIA_JS = """
+(function(){
+  var host=location.hostname.toLowerCase();
+  if(!(host==='youtube.com'||host.endsWith('.youtube.com'))||!window.MG||window.__mgYtMedia) return;
+  window.__mgYtMedia=1;
+  function reportPlayer(o){
+    try {
+      var d=o&&o.streamingData, fs=(d&&d.adaptiveFormats)||[];
+      if(!d)return;
+      var audio=fs.filter(function(f){return /^audio\//i.test(f.mimeType||'')&&f.url;})
+        .sort(function(a,b){return (b.bitrate||0)-(a.bitrate||0);})[0];
+      fs.forEach(function(f){
+        if(!f.url)return;
+        var m=(f.mimeType||'').split(';')[0], a=/^audio\//i.test(m);
+        MG.youtube(JSON.stringify({url:f.url,mime:m,resolution:f.qualityLabel||'',
+          audioUrl:(!a&&audio)?audio.url:'',referer:location.href}));
+      });
+      (d.formats||[]).forEach(function(f){
+        if(f.url)MG.youtube(JSON.stringify({url:f.url,mime:(f.mimeType||'').split(';')[0],
+          resolution:f.qualityLabel||'',referer:location.href}));
+      });
+    } catch(e) {}
+  }
+  function inspect(value){if(value&&typeof value==='object')reportPlayer(value);}
+  var initial=window.ytInitialPlayerResponse;
+  if(initial)inspect(initial);
+  try {
+    Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,
+      get:function(){return initial;},set:function(value){initial=value;inspect(value);}});
+  } catch(e) {}
+  var parse=JSON.parse;
+  JSON.parse=function(){var value=parse.apply(this,arguments);inspect(value);return value;};
+  var fetch0=window.fetch;
+  if(fetch0)window.fetch=function(){
+    var result=fetch0.apply(this,arguments);
+    result.then(function(response){
+      if(/\/youtubei\/v1\/player(?:[?&#]|$)/.test(response.url||'')){
+        response.clone().json().then(inspect).catch(function(){});
+      }
+    });
+    return result;
+  };
+  var open0=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(method,url){
+    this.__mgYtPlayer=/\/youtubei\/v1\/player(?:[?&#]|$)/.test(String(url||''));
+    if(this.__mgYtPlayer)this.addEventListener('load',function(){
+      try{inspect(this.responseType==='json'?this.response:JSON.parse(this.responseText));}catch(e){}
+    });
+    return open0.apply(this,arguments);
+  };
 })();
 """
 
@@ -145,6 +208,9 @@ private const val DESKTOP_UA =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 const val HOME_URL = "https://duckduckgo.com"
+
+private fun isYoutubeHost(host: String?): Boolean =
+    host.equals("youtube.com", true) || host?.endsWith(".youtube.com", true) == true
 
 private val compoundPublicSuffixes = setOf("co.uk", "com.au", "co.jp", "com.br", "co.nz", "co.in")
 
@@ -199,6 +265,8 @@ class TabState(
 
     private val main = Handler(Looper.getMainLooper())
     private var created = false
+    private var activeMediaElements = 0
+    private var playbackServiceStarted = false
     private var loadFailed = false
     private var failedUrl: String? = null
     private var errorShown = false
@@ -208,8 +276,14 @@ class TabState(
         private set
     val verificationMode: Boolean
         get() = verificationHost != null && verificationHost == siteDomain(Uri.parse(address).host)
+    private inner class BackgroundWebView(context: Context) : WebView(context) {
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(if (prefs.youtubeFeatures) android.view.View.VISIBLE else visibility)
+        }
+    }
+
     val webView: WebView by lazy {
-        WebView(context).also {
+        BackgroundWebView(context).also {
             created = true
             mobileUa = it.settings.userAgentString
             it.setBackgroundColor(0xFF0A0A0A.toInt())
@@ -223,6 +297,29 @@ class TabState(
 
     @JavascriptInterface
     fun backgroundOn(): Boolean = prefs.youtubeFeatures
+
+    @JavascriptInterface
+    fun mediaStarted() {
+        if (!prefs.youtubeFeatures) return
+        synchronized(this@TabState) {
+            activeMediaElements++
+            if (activeMediaElements == 1) {
+                playbackServiceStarted = true
+                PlaybackService.start(context)
+            }
+        }
+    }
+
+    @JavascriptInterface
+    fun mediaStopped() {
+        synchronized(this@TabState) {
+            activeMediaElements = (activeMediaElements - 1).coerceAtLeast(0)
+            if (activeMediaElements == 0 && playbackServiceStarted) {
+                playbackServiceStarted = false
+                PlaybackService.stop(context)
+            }
+        }
+    }
 
     @JavascriptInterface
     fun youtube(json: String) {
@@ -294,7 +391,7 @@ class TabState(
     }
 
     private fun addPending(item: MediaItem, ts: Long) {
-        if (MediaSniffer.isStreamingFragment(item.url)) return
+        if (shouldIgnoreYoutubeItem(item) || MediaSniffer.isStreamingFragment(item.url)) return
         if (media.any { it.url == item.url } || pending.any { it.item.url == item.url }) return
         pending.add(Pending(item.copy(headers = buildHeaders(item)), ts))
         if (pending.size > 200) pending.removeAt(0)
@@ -302,7 +399,7 @@ class TabState(
     }
 
     private fun promote(item: MediaItem) {
-        if (MediaSniffer.isStreamingFragment(item.url)) return
+        if (shouldIgnoreYoutubeItem(item) || MediaSniffer.isStreamingFragment(item.url)) return
         pending.removeAll { it.item.url == item.url }
         pendingCount = pending.size
         addMedia(item)
@@ -378,6 +475,9 @@ class TabState(
         if (earlyScript) {
             WebViewCompat.addDocumentStartJavaScript(wv, SNIFFER_JS, setOf("*"))
             WebViewCompat.addDocumentStartJavaScript(wv, PLAY_JS, setOf("*"))
+            WebViewCompat.addDocumentStartJavaScript(
+                wv, YOUTUBE_MEDIA_JS, setOf("https://youtube.com", "https://*.youtube.com")
+            )
             WebViewCompat.addDocumentStartJavaScript(
                 wv, YOUTUBE_AD_JS, setOf("https://youtube.com", "https://*.youtube.com")
             )
@@ -508,6 +608,7 @@ class TabState(
                 else { loadFailed = false; clearMedia() }
                 view.evaluateJavascript(PLAY_JS, null)
                 view.evaluateJavascript(SNIFFER_JS + SCAN_JS, null)
+                view.evaluateJavascript(YOUTUBE_MEDIA_JS, null)
                 if (prefs.adBlock && !verificationMode) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
                 else view.evaluateJavascript(AdBlocker.DISABLE_COSMETIC_JS, null)
                 view.evaluateJavascript("window.__mgSetSnifferEnabled(${!verificationMode && !searchPage})", null)
@@ -536,6 +637,7 @@ class TabState(
                 canGoBack = view.canGoBack()
                 view.evaluateJavascript(PLAY_JS, null)
                 view.evaluateJavascript(SNIFFER_JS + SCAN_JS, null)
+                view.evaluateJavascript(YOUTUBE_MEDIA_JS, null)
                 if (prefs.adBlock && !verificationMode) view.evaluateJavascript(AdBlocker.COSMETIC_JS, null)
                 else view.evaluateJavascript(AdBlocker.DISABLE_COSMETIC_JS, null)
                 view.evaluateJavascript("window.__mgSetSnifferEnabled(${!verificationMode && !searchPage})", null)
@@ -667,7 +769,7 @@ class TabState(
     }
 
     private fun addMedia(item: MediaItem) {
-        if (MediaSniffer.isStreamingFragment(item.url)) return
+        if (shouldIgnoreYoutubeItem(item) || MediaSniffer.isStreamingFragment(item.url)) return
         val existing = media.firstOrNull { it.url == item.url }
         media.removeAll { it.url == item.url }
         val captured = item.copy(headers = buildHeaders(item))
@@ -699,11 +801,32 @@ class TabState(
                 else if (item.type == "mpd") dashVariants[item.url] = DashInfo.load(item.url, h)
                 else {
                     val len = MediaProbe.size(item.url, h)
-                    if (len > 0) sizes[item.url] = len
+                    if (len > 0) {
+                        sizes[item.url] = len
+                        if (len < 150L * 1024L && isYoutubeMedia(item)) {
+                            media.removeAll { it.url == item.url }
+                            pending.removeAll { it.item.url == item.url }
+                            pendingCount = pending.size
+                            sizes.remove(item.url)
+                        }
+                    }
                 }
             } catch (_: Exception) { }
-            probed[item.url] = true
+            if (media.any { it.url == item.url }) probed[item.url] = true
+            else probed.remove(item.url)
         }
+    }
+
+    private fun isYoutubeMedia(item: MediaItem): Boolean {
+        val source = item.headers.entries.firstOrNull { it.key.equals("Referer", true) }?.value
+            ?: address
+        return isYoutubeHost(Uri.parse(source).host) || isYoutubeHost(Uri.parse(item.url).host)
+    }
+
+    private fun shouldIgnoreYoutubeItem(item: MediaItem): Boolean {
+        val uri = Uri.parse(item.url)
+        val searchSound = uri.path.orEmpty().startsWith("/s/search/audio/")
+        return searchSound && isYoutubeMedia(item)
     }
 
     fun clearMedia() {
@@ -737,6 +860,13 @@ class TabState(
 
     fun destroy() {
         scope.cancel()
+        synchronized(this) {
+            activeMediaElements = 0
+            if (playbackServiceStarted) {
+                playbackServiceStarted = false
+                PlaybackService.stop(context)
+            }
+        }
         if (!created) return
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()

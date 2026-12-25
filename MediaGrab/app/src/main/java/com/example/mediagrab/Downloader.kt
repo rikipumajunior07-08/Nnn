@@ -1362,9 +1362,13 @@ object Downloader {
         class TrackState(
             val destinationTrack: Int,
             val mime: String,
-            val frameDurationUs: Long,
-            var trackTimeOffsetUs: Long = 0L,
-            var lastWrittenPts: Long = -1L
+            val videoFrameRate: Int,
+            val sampleRate: Int,
+            var videoTimeOffsetUs: Long = 0L,
+            var writtenAudioFrames: Long = 0L,
+            var lastWrittenPts: Long = -1L,
+            var lastVideoSamplePts: Long = -1L,
+            var lastSampleDeltaUs: Long = 0L
         )
         val states = mutableListOf<List<TrackState>>()
         val muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -1389,21 +1393,13 @@ object Downloader {
                             (input.wantAudio && isAudio && !gotAudio)) {
                             val destinationTrack = muxer.addTrack(format)
                             extractor.selectTrack(i)
-                            val frameDurationUs = when {
-                                isVideo -> {
-                                    val fps = if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                                        format.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
-                                    } else 0.0
-                                    if (fps > 0.0) (1_000_000.0 / fps).toLong().coerceAtLeast(1L) else 33_333L
-                                }
-                                else -> {
-                                    val sampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                                        format.getInteger(MediaFormat.KEY_SAMPLE_RATE).toLong()
-                                    } else 0L
-                                    if (sampleRate > 0L) (1024_000_000L / sampleRate).coerceAtLeast(1L) else 20_000L
-                                }
-                            }
-                            inputStates += TrackState(destinationTrack, mime, frameDurationUs)
+                            val frameRate = if (isVideo && format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                                format.getInteger(MediaFormat.KEY_FRAME_RATE).coerceAtLeast(0)
+                            } else 0
+                            val sampleRate = if (isAudio && format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                format.getInteger(MediaFormat.KEY_SAMPLE_RATE).takeIf { it > 0 } ?: 48_000
+                            } else if (isAudio) 48_000 else 0
+                            inputStates += TrackState(destinationTrack, mime, frameRate, sampleRate)
                             trackCount++
                             if (isVideo) gotVideo = true else gotAudio = true
                         }
@@ -1457,7 +1453,18 @@ object Downloader {
                                 val size = extractor.readSampleData(buffer, 0)
                                 if (size >= 0) {
                                     val localPts = extractor.sampleTime.coerceAtLeast(0L)
-                                    val adjustedPts = state.trackTimeOffsetUs + localPts
+                                    val adjustedPts = if (state.mime.startsWith("audio/")) {
+                                        val audioPtsUs = state.writtenAudioFrames * 1024L * 1_000_000L /
+                                            state.sampleRate.coerceAtLeast(1)
+                                        state.writtenAudioFrames += 1024L
+                                        audioPtsUs
+                                    } else {
+                                        if (state.lastVideoSamplePts >= 0L && localPts > state.lastVideoSamplePts) {
+                                            state.lastSampleDeltaUs = localPts - state.lastVideoSamplePts
+                                        }
+                                        state.lastVideoSamplePts = localPts
+                                        state.videoTimeOffsetUs + localPts
+                                    }
                                     val finalPts = if (adjustedPts <= state.lastWrittenPts) {
                                         state.lastWrittenPts + 1L
                                     } else adjustedPts
@@ -1474,12 +1481,18 @@ object Downloader {
                         }
                         val segmentDurationUs = input.segmentDurationsUs.getOrNull(segmentIndex)
                         for (state in inputStates) {
+                            if (!state.mime.startsWith("video/")) continue
                             val finalPts = segmentLastPts[state] ?: continue
-                            val nextByFrame = finalPts + state.frameDurationUs
+                            val frameDurationUs = if (state.videoFrameRate > 0) {
+                                1_000_000L / state.videoFrameRate
+                            } else {
+                                state.lastSampleDeltaUs.takeIf { it > 0L } ?: 33_333L
+                            }
+                            val nextByFrame = finalPts + frameDurationUs
                             val nextByDuration = segmentDurationUs?.let {
-                                state.trackTimeOffsetUs + it
+                                state.videoTimeOffsetUs + it
                             } ?: 0L
-                            state.trackTimeOffsetUs = maxOf(nextByFrame, nextByDuration)
+                            state.videoTimeOffsetUs = maxOf(nextByFrame, nextByDuration)
                         }
                     } finally {
                         extractor.release()
