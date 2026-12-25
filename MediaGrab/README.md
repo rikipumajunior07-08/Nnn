@@ -11,12 +11,12 @@ Browser dengan pemblokir iklan, penangkap media, dan download manager (Kotlin + 
 - Browser: blokir iklan (blocklist.txt), blokir pop-up/redirect skema aneh, mode desktop, markah, muat ulang, hapus cache/cookie.
 - Penangkap media: deteksi lewat request jaringan (mp4, webm, mkv, mp3, m4a, aac, ogg, m3u8, mpd) dan lewat tag <video>/<audio>/og:video.
 - Download manager: antrean (3 bersamaan), jeda/lanjut, daftar tersimpan antar sesi, notifikasi progres + Foreground Service, suara notifikasi saat selesai, opsi Wi-Fi saja.
-- HLS (.m3u8) tanpa enkripsi: pilih kualitas tertinggi, gabung jadi .ts atau .mp4 (fMP4); init segment `EXT-X-MAP` disimpan terpisah, fragmen fMP4 diproses dengan init header dan dapat dilanjutkan tanpa mengunduh ulang fragmen yang tersimpan.
+- HLS (.m3u8) tanpa enkripsi: pilih kualitas tertinggi, gabung jadi .ts atau .mp4 (fMP4); playlist video dan audio terpisah mengikuti init segment `EXT-X-MAP` masing-masing, lalu setiap init + fragmen dirakit berurutan dan di-remux memakai timestamp asli. Fragmen yang tersimpan dapat dipakai ulang saat retry tanpa mengunduh ulang.
 - Dialog "Berkas terdeteksi!" gaya 1DM: tiap kualitas HLS (resolusi, perkiraan ukuran, jumlah bagian, durasi) tampil sebagai pilihan sendiri, "Video + audio" atau "Tidak ada suara".
 - Audio terpisah (EXT-X-MEDIA) diunduh lalu digabung dengan video menjadi MP4 (MediaMuxer, eksperimental).
 - Dialog "Unduh berkas!": ubah tautan dan nama file, judul halaman sebagai nama, estimasi ukuran, pilihan 1/4/8/16 koneksi, Wi-Fi saja, coba lagi, konversi .ts ke .mp4, tombol Tambah (antre, dijeda) / Mulai. Tautan manual juga meminta konfirmasi sebelum dimulai.
 - Daftar Unduhan punya filter: Semuanya, Mengunduh, Selesai, Galat, Dijeda.
-- Multi-koneksi (1-16, default 4): file HTTP dibagi per rentang byte (Range) dan bisa dilanjutkan per bagian; segmen HLS diunduh paralel tapi ditulis berurutan.
+- Multi-koneksi (1-16, default 4): file HTTP dibagi per rentang byte (Range) dan bisa dilanjutkan per bagian; segmen HLS diunduh paralel tapi ditulis berurutan. Kecepatan unduh total dan per item dihitung dari byte yang diterima serta diperbarui secara live.
 - Tampilan gaya 1DM: bilah alamat (kotak jumlah tab, ikon kunci, muat ulang/berhenti, ikon unduhan dengan lencana jumlah berkas terdeteksi, menu), panel Tab dari kiri (cari, tutup, tutup semua, kembali/beranda/maju, tab baru).
 - Daftar Unduhan gaya 1DM: ikon per jenis file, tab status, urutkan, cari, waktu berjalan, tombol Tambah (+), menu per item (putar, lokasi folder, salin tautan).
 - Folder unduhan pilihan sendiri (Storage Access Framework): dari dialog "Unduh berkas!" atau Pengaturan. Bila dipilih, menggantikan "Simpan ke galeri".
