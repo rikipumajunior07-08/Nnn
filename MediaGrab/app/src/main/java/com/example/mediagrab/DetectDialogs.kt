@@ -522,12 +522,20 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
     val field = TextStyle(color = MaterialTheme.colorScheme.onSurface, fontSize = 14.sp)
 
     Dialog(onDismissRequest = onCancel, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(
-            shape = RoundedCornerShape(6.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
-        ) {
-            Column(Modifier.padding(start = 18.dp, end = 10.dp, top = 12.dp, bottom = 4.dp)) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val landscape = maxWidth >= 600.dp
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = if (landscape) {
+                    Modifier.widthIn(max = 440.dp).fillMaxHeight(0.82f)
+                        .align(Alignment.CenterEnd).padding(end = 16.dp)
+                } else Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+            ) {
+            Column(
+                (if (landscape) Modifier.fillMaxSize() else Modifier)
+                    .padding(start = 18.dp, end = 10.dp, top = 12.dp, bottom = 4.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Unduh berkas!", fontSize = 20.sp, modifier = Modifier.weight(1f))
                     Box {
@@ -639,6 +647,7 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
                     FooterButton("BATAL", dim, onCancel)
                     FooterButton("MULAI") { if (tooBig) confirmSpace = true else go(true) }
                 }
+            }
             }
         }
     }

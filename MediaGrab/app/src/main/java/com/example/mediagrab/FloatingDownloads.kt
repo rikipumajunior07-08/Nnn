@@ -65,17 +65,23 @@ fun FloatingDownloads(
     val dim by animateFloatAsState(if (visible) 0.28f else 0f, label = "dim")
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val landscape = maxWidth >= 600.dp
         val maxWpx = with(density) { maxWidth.toPx() }
         val maxHpx = with(density) { maxHeight.toPx() }
-        if (dim > 0.001f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dim)))
+        if (!landscape && dim > 0.001f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dim)))
 
-        val wShow = (if (big) maxWidth.value * 0.8f else wDp).coerceIn(240f, (maxWidth.value - 16f).coerceAtLeast(240f))
-        val hShow = (if (big) maxHeight.value * 0.85f else hDp).coerceIn(180f, (maxHeight.value - 16f).coerceAtLeast(180f))
+        val maxPanelWidth = if (landscape) 440f else maxWidth.value - 16f
+        val maxPanelHeight = if (landscape) maxHeight.value * 0.75f else maxHeight.value - 16f
+        val wShow = (if (big) maxWidth.value * 0.8f else wDp)
+            .coerceIn(240f, maxPanelWidth.coerceAtLeast(240f))
+        val hShow = (if (big) maxHeight.value * 0.85f else hDp)
+            .coerceIn(180f, maxPanelHeight.coerceAtLeast(180f))
         val wPx = with(density) { wShow.dp.toPx() }
         val hPx = with(density) { hShow.dp.toPx() }
         val pad = with(density) { 12.dp.toPx() }
         val x = (if (offX.isNaN()) maxWpx - wPx - pad else offX).coerceIn(0f, (maxWpx - wPx).coerceAtLeast(0f))
-        val y = (if (offY.isNaN()) with(density) { 52.dp.toPx() } else offY).coerceIn(0f, (maxHpx - hPx).coerceAtLeast(0f))
+        val y = (if (offY.isNaN()) with(density) { (if (landscape) 16.dp else 52.dp).toPx() } else offY)
+            .coerceIn(0f, (maxHpx - hPx).coerceAtLeast(0f))
 
         AnimatedVisibility(
             visible,

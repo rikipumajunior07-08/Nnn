@@ -10,8 +10,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -60,6 +62,7 @@ fun BrowserScreen(
     var showHistory by remember { mutableStateOf(false) }
     var showTabs by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    var showAddLink by remember { mutableStateOf(false) }
 
     val tab = state.current
     LaunchedEffect(tab.id) { tab.ensureLoaded() }   // tab dimuat saat browser dibuka, bukan saat aplikasi mulai
@@ -72,8 +75,18 @@ fun BrowserScreen(
     val tasks by Downloader.tasks.collectAsState()
     val activeDlCount = tasks.count { it.state == DlState.RUNNING || it.state == DlState.QUEUED }
 
-    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        val wideLayout = maxWidth >= 600.dp || state.desktop
         Row(Modifier.fillMaxSize()) {
+        if (wideLayout) {
+            MediaGrabRail(
+                active = "Browser",
+                onBrowser = {},
+                onDownloads = onOpenDownloads,
+                onAddLink = { showAddLink = true },
+                onSettings = onOpenSettings
+            )
+        }
         Column(Modifier.weight(1f).fillMaxHeight()) {
             // Strip tab dihapus; tab dibuka lewat menu titik tiga (Tab baru / Daftar tab)
             // Toolbar Navigasi & URL Tunggal Ala Edge Desktop
@@ -167,6 +180,36 @@ fun BrowserScreen(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(18.dp).clickable { input = TextFieldValue(""); edited = true }
                         )
+                    }
+                }
+
+                if (wideLayout) {
+                    Row(
+                        Modifier.widthIn(max = 188.dp).horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        state.tabs.forEachIndexed { index, item ->
+                            val selected = index == state.currentIndex
+                            Column(
+                                Modifier.widthIn(min = 40.dp, max = 82.dp)
+                                    .clickable { state.selectTab(index) }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    item.title.ifBlank { item.address.ifBlank { "New tab" } },
+                                    fontSize = 10.sp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(3.dp))
+                                Box(
+                                    Modifier.fillMaxWidth().height(2.dp)
+                                        .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -332,6 +375,8 @@ fun BrowserScreen(
 
     val refreshing by Downloader.refreshTarget.collectAsState()
     LaunchedEffect(refreshing) { if (refreshing != null) showMedia = true }
+
+    if (showAddLink) AddUrlDialog(state.prefs, tab.title, onClose = { showAddLink = false })
 
     tab.longLink?.let { link ->
         AlertDialog(
