@@ -97,12 +97,15 @@ fun BrowserScreen(
                     .padding(horizontal = 8.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (wideLayout) {
                 IconButton(onClick = { if (state.webView.canGoBack()) state.webView.goBack() }, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
                 }
                 IconButton(onClick = { if (state.webView.canGoForward()) state.webView.goForward() }, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowForward, "Maju", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(17.dp))
                 }
+                }
+                if (wideLayout) {
                 IconButton(onClick = { if (loading) state.webView.stopLoading() else state.webView.reload() }, modifier = Modifier.size(30.dp)) {
                     Icon(
                         if (loading) Icons.Default.Close else Icons.Default.Refresh,
@@ -125,6 +128,10 @@ fun BrowserScreen(
                     Text(state.tabs.size.toString(), fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurface)
                 }
 
+                IconButton(onClick = { state.home() }, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Home, "Beranda", Modifier.size(17.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                }
                 // Bilah Alamat URL
                 Row(
                     modifier = Modifier
@@ -137,9 +144,9 @@ fun BrowserScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        if (secure) Icons.Default.Lock else Icons.Default.LockOpen,
+                        if (secure) Icons.Default.VerifiedUser else Icons.Default.LockOpen,
                         contentDescription = null,
-                        tint = if (secure) Color(0xFF6CCB5F) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (secure) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(Modifier.width(6.dp))
@@ -219,16 +226,14 @@ fun BrowserScreen(
                 Box(
                     modifier = Modifier
                         .size(38.dp)
-                        .then(if (visible.isNotEmpty() || showMedia) Modifier.glow(RoundedCornerShape(10.dp), 8.dp, 0.4f) else Modifier)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (visible.isNotEmpty() || showMedia) accentBrush() else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent)))
-                        .clickable { showMedia = !showMedia },
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { showMedia = !showMedia },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Extension,
-                        contentDescription = "Ekstensi MediaGrab",
-                        tint = if (visible.isNotEmpty() || showMedia) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                        imageVector = Icons.Default.Download,
+                        contentDescription = "Media terdeteksi",
+                        tint = if (showMedia) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.size(18.dp)
                     )
                     if (visible.isNotEmpty()) {
@@ -259,6 +264,7 @@ fun BrowserScreen(
                         Icon(Icons.Default.MoreVert, "Menu", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(17.dp))
                     }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        DropdownMenuItem(text = { Text("Muat ulang") }, onClick = { showMenu = false; state.webView.reload() })
                         DropdownMenuItem(text = { Text("Tab baru") }, onClick = { showMenu = false; state.newTab() })
                         DropdownMenuItem(text = { Text("Daftar tab (${state.tabs.size})") }, onClick = { showMenu = false; showTabs = true })
                         DropdownMenuItem(text = { Text("Unduhan") }, onClick = { showMenu = false; onOpenDownloads() })
@@ -366,6 +372,21 @@ fun BrowserScreen(
             }
 
             if (state.desktop) DesktopStatus(state)
+            if (!wideLayout) Row(
+                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton({ if (state.webView.canGoBack()) state.webView.goBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Kembali") }
+                IconButton({ if (state.webView.canGoForward()) state.webView.goForward() }) { Icon(Icons.AutoMirrored.Filled.ArrowForward, "Maju") }
+                IconButton({ state.home() }) { Icon(Icons.Default.Home, "Beranda") }
+                IconButton({ showTabs = true }) {
+                    Box(Modifier.size(22.dp).border(1.5.dp, MaterialTheme.colorScheme.onSurface, RoundedCornerShape(5.dp)), contentAlignment = Alignment.Center) {
+                        Text(state.tabs.size.toString(), fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                IconButton(onOpenSettings) { Icon(Icons.Default.Tune, "Pengaturan") }
+            }
         }
         }
 

@@ -11,14 +11,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
 // Dua tema gelap: 0 = Emas (asli), 1 = Biru malam
-val GoldBlack = Color(0xFF0A0A0A)
-val GoldSurface = Color(0xFF141414)
-val GoldSurfaceHigh = Color(0xFF1E1E1E)
-val GoldBorder = Color(0xFF332D1C)
-val Gold = Color(0xFFD4AF37)
-val GoldLight = Color(0xFFE8C766)
-val GoldText = Color(0xFFF4EFE1)
-val GoldTextDim = Color(0xFFB5AC91)
+val GoldBlack = Color(0xFF0E0E10)
+val GoldSurface = Color(0xFF17171B)
+val GoldSurfaceHigh = Color(0xFF212126)
+val GoldBorder = Color(0xFF2C2C33)
+val Gold = Color(0xFFFFC107)
+val GoldLight = Color(0xFFFFD54F)
+val GoldText = Color(0xFFF2F2F4)
+val GoldTextDim = Color(0xFFA0A0AA)
 
 private fun darkScheme(
     bg: Long, surface: Long, high: Long, border: Long,
@@ -46,8 +46,8 @@ private fun darkScheme(
 )
 
 private val BlackGoldColorScheme = darkScheme(
-    0xFF0A0A0A, 0xFF141414, 0xFF1E1E1E, 0xFF332D1C,
-    0xFFD4AF37, 0xFFE8C766, 0xFFF4EFE1, 0xFFB5AC91, 0xFF0A0A0A, 0xFF3A2F0B, 0xFFF5DE8E
+    0xFF0E0E10, 0xFF17171B, 0xFF212126, 0xFF2C2C33,
+    0xFFFFC107, 0xFFFFD54F, 0xFFF2F2F4, 0xFFA0A0AA, 0xFF0E0E10, 0xFF3A2F0B, 0xFFF5DE8E
 )
 
 private val NightBlueColorScheme = darkScheme(

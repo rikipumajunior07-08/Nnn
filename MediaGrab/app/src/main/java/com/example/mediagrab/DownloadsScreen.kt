@@ -231,19 +231,8 @@ fun DownloadsScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Unduhan",
-                    color = MaterialTheme.colorScheme.onBackground,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = if (desktopLayout) 19.sp else 24.sp
-                )
-                Text(
-                    text = "${activeTasks.size} aktif" +
-                        (if (!desktopLayout) " • ${fmtSpeed(totalSpeed)}" else "") +
-                        (if (freeBytes > 0) " • sisa ${fmtSize(freeBytes)}" else ""),
-                    color = MaterialTheme.colorScheme.secondary,
-                    fontSize = 11.5.sp
-                )
+                Wordmark()
+                if (desktopLayout) Text("${activeTasks.size} aktif", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
             }
             if (desktopLayout) {
                 SpeedChip(totalSpeed, speedHistory)
@@ -299,6 +288,8 @@ fun DownloadsScreen(
             }
         }
 
+        if (!desktopLayout) SummaryCard(totalSpeed, speedHistory, activeTasks.size, freeBytes)
+
         // 2. Kolom cari bulat + filter segmen
         Column(modifier = Modifier.padding(horizontal = if (desktopLayout) 10.dp else 14.dp, vertical = 4.dp)) {
             OutlinedTextField(
@@ -314,19 +305,18 @@ fun DownloadsScreen(
                     }
                 } else null,
                 singleLine = true,
-                shape = RoundedCornerShape(24.dp),
+                shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = MaterialTheme.colorScheme.secondary,
                     unfocusedBorderColor = MaterialTheme.colorScheme.outline,
-                    focusedContainerColor = Color(0xFF1E1E1E),
-                    unfocusedContainerColor = Color(0xFF1E1E1E)
+                    focusedContainerColor = MaterialTheme.colorScheme.surface,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surface
                 ),
                 modifier = Modifier.fillMaxWidth().height(if (desktopLayout) 42.dp else 50.dp)
             )
 
             Spacer(Modifier.height(if (desktopLayout) 4.dp else 10.dp))
 
-            if (desktopLayout) {
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically
@@ -338,7 +328,7 @@ fun DownloadsScreen(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                label, fontSize = 11.sp,
+                                "$label (${tasks.count { matches(i, it) }})", fontSize = 12.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (selected) Color(0xFFFFC107) else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1
@@ -351,30 +341,6 @@ fun DownloadsScreen(
                         }
                     }
                 }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
-                        .background(Color(0xFF1E1E1E), RoundedCornerShape(12.dp)).padding(3.dp)
-                ) {
-                    segLabels.forEachIndexed { i, label ->
-                        val count = tasks.count { matches(i, it) }
-                        val selected = filter == i
-                        Box(
-                            modifier = Modifier.widthIn(min = 88.dp).clip(RoundedCornerShape(9.dp))
-                                .background(if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
-                                .clickable { filter = i }.padding(vertical = 8.dp, horizontal = 2.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (count > 0) "$label $count" else label,
-                                fontSize = 10.5.sp, maxLines = 1,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
             Spacer(Modifier.height(if (desktopLayout) 0.dp else 6.dp))
         }
         FadeDivider()
@@ -385,7 +351,21 @@ fun DownloadsScreen(
             Row(Modifier.fillMaxSize()) {
                 if (shown.isEmpty()) {
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                        Text("Belum ada unduhan", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
+                            Box(Modifier.size(72.dp).border(1.dp, MaterialTheme.colorScheme.primary, CircleShape), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Default.Download, null, Modifier.size(30.dp), tint = MaterialTheme.colorScheme.primary)
+                            }
+                            Spacer(Modifier.height(16.dp))
+                            Text("Belum ada unduhan", color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Spacer(Modifier.height(8.dp))
+                            Text("Buka video di browser atau tempel link.", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp, textAlign = TextAlign.Center)
+                            Spacer(Modifier.height(12.dp))
+                            Row {
+                                Button(onClick = onOpenBrowser) { Text("Buka Browser") }
+                                Spacer(Modifier.width(8.dp))
+                                OutlinedButton(onClick = { showAdd = true }) { Text("+ Tambah Link") }
+                            }
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -404,7 +384,7 @@ fun DownloadsScreen(
                 if (wide) {
                     val selected = shown.firstOrNull { it.id == selectedId }
                     val inspectorWidth = (this@BoxWithConstraints.maxWidth * 0.38f).coerceIn(280.dp, 420.dp)
-                    if (selected != null) InspectorPanel(selected, Modifier.width(inspectorWidth))
+                    if (selected != null) InspectorPanel(selected, onRefreshInBrowser, Modifier.width(inspectorWidth))
                     else EmptyInspectorPanel(Modifier.width(inspectorWidth))
                 }
             }
@@ -460,15 +440,15 @@ private fun SpeedChip(speed: Long, samples: List<Long>) {
 @Composable
 private fun DualToneProgress(progress: Float, color: Color) {
     BoxWithConstraints(
-        Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp))
-            .background(Color(0xFF2A2A30))
+        Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp))
+            .background(MaterialTheme.colorScheme.outline)
     ) {
         Box(
             Modifier.fillMaxHeight().fillMaxWidth(progress.coerceIn(0f, 1f))
                 .background(
                     Brush.horizontalGradient(
-                        if (color == Color(0xFF6CCB5F)) listOf(color, color.copy(alpha = 0.65f))
-                        else listOf(Color(0xFFFFE082), Color(0xFFFFA000))
+                        if (color == Color(0xFF6CCB5F)) listOf(Color(0xFF3E8E41), Color(0xFFFFC107))
+                        else listOf(Color(0xFF9A7410), Color(0xFFFFC107))
                     ),
                     RoundedCornerShape(4.dp)
                 )
@@ -566,33 +546,15 @@ private fun TaskRow(
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 7.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Color(0xFF17171B))
-            .then(if (selected) Modifier.border(1.dp, Color(0xFFFFC107), RoundedCornerShape(12.dp)) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 5.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .border(1.dp, if (selected || active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
             .clickable { if (wide) onSelect() else showDetails = true }
             .padding(horizontal = 12.dp, vertical = if (wide) 10.dp else 8.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.size(36.dp).border(1.dp, Color(0xFF454545), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Image(
-                    painter = painterResource(fileIconRes(t.name)),
-                    contentDescription = null,
-                    modifier = Modifier.size(25.dp)
-                )
-                if (fileIconRes(t.name) == R.drawable.ic_file_doc) {
-                    Text(
-                        text = extBadgeFor(t.name),
-                        color = Color.White,
-                        fontSize = 6.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 5.dp)
-                    )
-                }
-            }
+            Thumb(t.name, t.resolution, done)
             Spacer(Modifier.width(10.dp))
 
             Column(Modifier.weight(1f)) {
@@ -600,7 +562,7 @@ private fun TaskRow(
                     Text(
                         text = t.name,
                         modifier = Modifier.weight(1f),
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.Medium,
@@ -638,11 +600,7 @@ private fun TaskRow(
                         modifier = Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(2.dp))
                     )
                 } else {
-                    if (wide) DualToneProgress(progress, progressColor)
-                    else LinearProgressIndicator(
-                            progress = { progress }, color = progressColor, trackColor = Color(0xFF333333),
-                            modifier = Modifier.fillMaxWidth().height(2.dp).clip(RoundedCornerShape(2.dp))
-                        )
+                    DualToneProgress(progress, progressColor)
                 }
                 Spacer(Modifier.height(5.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -687,12 +645,12 @@ private fun TaskRow(
                         val actionColor = if (active) Color(0xFFFFC107) else Color(0xFF6CCB5F)
                         IconButton(
                             onClick = { if (active) Downloader.pause(t.id) else Downloader.resume(t.id) },
-                            modifier = Modifier.size(25.dp).border(1.dp, actionColor, CircleShape)
+                            modifier = Modifier.size(32.dp).background(actionColor, RoundedCornerShape(10.dp))
                         ) {
                             Icon(
                                 imageVector = if (active) Icons.Default.Pause else Icons.Default.PlayArrow,
                                 contentDescription = if (active) "Jeda" else "Lanjut",
-                                tint = actionColor,
+                                tint = Color(0xFF0E0E10),
                                 modifier = Modifier.size(15.dp)
                             )
                         }
@@ -802,16 +760,61 @@ private fun shareDownload(ctx: Context, t: DownloadTask) {
 }
 
 @Composable
-private fun InspectorPanel(t: DownloadTask, modifier: Modifier = Modifier) {
+private fun InspectorPanel(t: DownloadTask, onBrowse: (String?) -> Unit, modifier: Modifier = Modifier) {
+    val ctx = LocalContext.current
+    var refresh by remember(t.id) { mutableStateOf(false) }
+    var delete by remember(t.id) { mutableStateOf(false) }
+    val done = t.state == DlState.DONE
+    val active = t.state == DlState.RUNNING || t.state == DlState.QUEUED
+    val progress = if (done) 1f else if (t.total > 0) (t.done.toFloat() / t.total).coerceIn(0f, 1f) else 0f
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    @Composable fun Field(label: String, value: String) {
+        Text(label, color = dim, fontSize = 11.sp)
+        Text(value, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.sp)
+        Spacer(Modifier.height(10.dp))
+    }
     Column(
         modifier.fillMaxHeight()
-            .background(Color(0xFF1E1E1E), RoundedCornerShape(14.dp))
-            .padding(16.dp)
+            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.dp))
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+            .padding(16.dp).verticalScroll(rememberScrollState())
     ) {
-        Text("Download Inspector", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Inspektur Unduhan", color = dim, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        Text(t.name, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Spacer(Modifier.height(8.dp))
+        Text("${statusLabel(t)} (${percent(t)}%)", color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        DualToneProgress(progress, if (done) Color(0xFF6CCB5F) else MaterialTheme.colorScheme.primary)
         Spacer(Modifier.height(12.dp))
-        InspectorDetails(t, LocalContext.current)
+        Field("Kecepatan", fmtSpeed(t.speed))
+        Field("Sambungan aktif", "${t.threads.coerceAtLeast(1)} Threads${if (t.threadsAuto) " (Auto)" else ""}")
+        Field("URL Sumber", t.url.ifEmpty { "—" })
+        if (t.url.isNotEmpty()) Row {
+            OutlinedButton({
+                ctx.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("url", t.url))
+            }) { Text("Salin") }
+            Spacer(Modifier.width(8.dp))
+            if (!done) OutlinedButton({ refresh = true }) { Text("Perbarui Tautan") }
+        }
+        Spacer(Modifier.height(10.dp))
+        Field("Jalur Penyimpanan", Folders.locationOf(t))
+        if (t.totalParts > 0) Field("Detail Bagian", "${t.totalParts} bagian")
+        if (t.started > 0) Field("Waktu Mulai", java.text.SimpleDateFormat("d MMM yyyy, HH:mm", java.util.Locale("id")).format(java.util.Date(t.started)))
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            if (!done && t.url.isNotEmpty()) {
+                Button({ if (active) Downloader.pause(t.id) else Downloader.resume(t.id) }) { Text(if (active) "JEDA" else "LANJUT") }
+                Spacer(Modifier.width(8.dp))
+            }
+            OutlinedButton({
+                runCatching { ctx.startActivity(Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+            }) { Text("BUKA FOLDER") }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton({ delete = true }) { Text("HAPUS", color = MaterialTheme.colorScheme.error) }
+        }
     }
+    if (refresh) RefreshDialog(t, onBrowse) { refresh = false }
+    if (delete) DeleteDialog(t) { delete = false }
 }
 
 @Composable
@@ -1011,4 +1014,57 @@ internal fun AddUrlDialog(prefs: Prefs, pageTitle: String, onClose: () -> Unit) 
         },
         dismissButton = { TextButton(onClose) { Text("Batal") } }
     )
+}
+
+@Composable
+private fun Wordmark() {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.size(48.dp))
+        Spacer(Modifier.width(8.dp))
+        Text("Media", color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+        Text("Grab", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold, fontSize = 20.sp)
+    }
+}
+
+@Composable
+private fun SummaryCard(speed: Long, samples: List<Long>, active: Int, freeBytes: Long) {
+    val total = remember { runCatching { StatFs(android.os.Environment.getExternalStorageDirectory().path).totalBytes }.getOrDefault(0L) }
+    val used = if (total > 0 && freeBytes > 0) 1f - freeBytes.toFloat() / total else 0f
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(14.dp))
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+            .padding(12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SpeedChip(speed, samples)
+            Spacer(Modifier.weight(1f))
+            Text("$active Aktif", color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+        }
+        Spacer(Modifier.height(10.dp))
+        DualToneProgress(used, MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.height(6.dp))
+        Text(if (freeBytes > 0) "Sisa ${fmtSize(freeBytes)} • Internal" else "Internal", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun Thumb(name: String, resolution: String?, done: Boolean) {
+    val audio = fileIconRes(name) == R.drawable.ic_file_audio
+    val res = resolution?.takeIf { it.isNotBlank() }?.let { if ('x' in it) "${it.substringAfter('x')}p • " else "$it • " } ?: ""
+    Box(
+        Modifier.size(width = 84.dp, height = 58.dp).clip(RoundedCornerShape(8.dp))
+            .background(Brush.linearGradient(listOf(Color(0xFF2E3A45), Color(0xFF3A2418)))),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            if (done) Icons.Default.Check else if (audio) Icons.Default.MusicNote else iconFor(name), null,
+            tint = if (done) Color(0xFF4ADE80) else Color(0xFFFFC107)
+        )
+        Text(
+            res + extBadgeFor(name), color = Color.White, fontSize = 8.sp,
+            modifier = Modifier.align(Alignment.BottomStart).padding(3.dp)
+                .background(Color(0xCC000000), RoundedCornerShape(4.dp)).padding(horizontal = 4.dp)
+        )
+    }
 }

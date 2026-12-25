@@ -525,19 +525,22 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val landscape = maxWidth >= 600.dp
             Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
                 modifier = if (landscape) {
                     Modifier.widthIn(max = 440.dp).fillMaxHeight(0.82f)
-                        .align(Alignment.CenterEnd).padding(end = 16.dp)
-                } else Modifier.fillMaxWidth().padding(horizontal = 10.dp)
+                        .align(Alignment.BottomEnd).padding(16.dp)
+                } else Modifier.fillMaxWidth().align(Alignment.BottomCenter).padding(10.dp)
             ) {
             Column(
                 (if (landscape) Modifier.fillMaxSize() else Modifier)
                     .padding(start = 18.dp, end = 10.dp, top = 12.dp, bottom = 4.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Unduh berkas!", fontSize = 20.sp, modifier = Modifier.weight(1f))
+                    Icon(Icons.Default.Download, null, tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Unduh berkas!", fontSize = 18.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
                     Box {
                         FlatIcon(Icons.Outlined.Dns, "Jumlah koneksi", dim) { connMenu = true }
                         DropdownMenu(connMenu, { connMenu = false }) {
@@ -644,8 +647,9 @@ fun DownloadDialog(state: BrowserState, c: Candidate, onCancel: () -> Unit, onDo
                 Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     FooterButton("TAMBAH") { go(false) }
                     Spacer(Modifier.weight(1f))
-                    FooterButton("BATAL", dim, onCancel)
-                    FooterButton("MULAI") { if (tooBig) confirmSpace = true else go(true) }
+                    OutlinedButton(onCancel) { Text("BATAL", color = dim) }
+                    Spacer(Modifier.width(8.dp))
+                    Button({ if (tooBig) confirmSpace = true else go(true) }) { Text("MULAI", fontWeight = FontWeight.Bold) }
                 }
             }
             }
