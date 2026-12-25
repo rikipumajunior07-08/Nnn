@@ -238,6 +238,8 @@ object Downloader {
             File(dir, t.file.name + ".v.tmp.seg").delete()
             File(dir, t.file.name + ".a.tmp.seg").delete()
             File(dir, t.file.name + ".sub.tmp.seg").delete()
+            File(dir, ".hls-${t.id}-video").deleteRecursively()
+            File(dir, ".hls-${t.id}-audio").deleteRecursively()
         }
         tasks.update { l -> l.filter { it.id != id } }
         persist()
@@ -923,20 +925,33 @@ object Downloader {
         return playUrl to text
     }
 
-    /** Daftar URL segmen (init segment fMP4 di depan) dan apakah fMP4. */
-    private fun segmentsOf(playUrl: String, text: String): Pair<List<String>, Boolean> {
+    private data class HlsPlaylist(val segments: List<String>, val initUrl: String?) {
+        val isFmp4: Boolean get() = initUrl != null
+        val allItems: List<String> get() = listOfNotNull(initUrl) + segments
+    }
+
+    /** URL segmen media dan init segment, masing-masing di-resolve terhadap URL manifest. */
+    private fun segmentsOf(playUrl: String, text: String): HlsPlaylist {
         if (text.lines().any { it.startsWith("#EXT-X-KEY") && !it.contains("METHOD=NONE") })
             throw IOException("Stream terenkripsi, tidak didukung")
-        val items = mutableListOf<String>()
-        val mapUri = Regex("#EXT-X-MAP:.*URI=\"([^\"]+)\"").find(text)?.groupValues?.get(1)
-        val initSegment = mapUri?.let { resolveMediaUrl(playUrl, it) }
-        if (initSegment != null) items.add(initSegment)
-        text.lines().filter { it.isNotBlank() && !it.startsWith("#") }
+        val initSegment = HlsInfo.initSegmentUrl(playUrl, text)
+        val items = text.lines().filter { it.isNotBlank() && !it.startsWith("#") }
             .map { resolveMediaUrl(playUrl, it.trim()) }
             .filter { it != initSegment }
-            .forEach { items.add(it) }
-        if (items.size <= (if (mapUri != null) 1 else 0)) throw IOException("Tidak ada segmen")
-        return items to (mapUri != null)
+        if (items.isEmpty()) throw IOException("Tidak ada segmen")
+        return HlsPlaylist(items, initSegment)
+    }
+
+    private fun hasCompleteLegacyHlsFile(file: File, itemCount: Int): Boolean {
+        val side = File(dir, file.name + ".seg")
+        if (!file.isFile || !side.isFile) return false
+        return try {
+            val saved = side.readLines()
+            saved.getOrNull(0)?.trim()?.toIntOrNull() == itemCount &&
+                file.length() >= (saved.getOrNull(1)?.trim()?.toLongOrNull() ?: return false)
+        } catch (_: IOException) {
+            false
+        }
     }
 
     private suspend fun runDash(task: DownloadTask) {
@@ -1040,16 +1055,71 @@ object Downloader {
         }
 
         val (vPlay, vText) = resolvePlaylist(t.url, h)
-        val (vItems, vFmp4) = segmentsOf(vPlay, vText)
+        val videoPlaylist = segmentsOf(vPlay, vText)
         val audioUrl = t0.audioUrl
-        val aItems: List<String> = if (audioUrl != null) {
+        val audioPlaylist = if (audioUrl != null) {
             val (ap, at) = resolvePlaylist(audioUrl, h)
-            segmentsOf(ap, at).first
-        } else emptyList()
+            segmentsOf(ap, at)
+        } else null
 
-        val total = (vItems.size + aItems.size).toLong()
+        val isSegmentMux = videoPlaylist.isFmp4 &&
+            (audioPlaylist == null || audioPlaylist.isFmp4)
+        val videoPartsDir = File(dir, ".hls-${t0.id}-video")
+        val audioPartsDir = File(dir, ".hls-${t0.id}-audio")
+        val videoInit = File(videoPartsDir, "init_video.mp4")
+        val audioInit = File(audioPartsDir, "init_audio.mp4")
+        val total = (if (isSegmentMux) {
+            videoPlaylist.segments.size + 1 +
+                (audioPlaylist?.let { it.segments.size + 1 } ?: 0)
+        } else {
+            videoPlaylist.allItems.size + (audioPlaylist?.allItems?.size ?: 0)
+        }).toLong()
         change(t0.id) { it.copy(totalParts = total.toInt(), threads = conns) }
         val count = AtomicLong(0L)
+
+        fun savePart(file: File, bytes: ByteArray) {
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            FileOutputStream(tmp).use { it.write(bytes) }
+            if (file.exists() && !file.delete()) throw IOException("Tidak dapat mengganti bagian tersimpan")
+            if (!tmp.renameTo(file)) throw IOException("Tidak dapat menyimpan bagian HLS")
+        }
+
+        suspend fun grabFmp4(playlist: HlsPlaylist, partsDir: File, initFile: File): List<File> {
+            if (!partsDir.exists() && !partsDir.mkdirs()) throw IOException("Tidak dapat membuat folder bagian HLS")
+            val initUrl = playlist.initUrl ?: throw IOException("Init segment fMP4 tidak ditemukan")
+            if (!initFile.isFile || initFile.length() == 0L) {
+                savePart(initFile, getSeg(initUrl))
+            }
+            change(t0.id) { it.copy(done = maxOf(it.done, count.incrementAndGet()), total = total) }
+            val files = playlist.segments.indices.map { index ->
+                File(partsDir, "segment_%06d.m4s".format(index))
+            }
+            coroutineScope {
+                var next = 0
+                val window = ArrayDeque<Pair<Int, Deferred<ByteArray>>>()
+                var completed = 0
+                while (completed < files.size) {
+                    while (window.size < conns && next < files.size) {
+                        val index = next++
+                        val existing = files[index]
+                        if (existing.isFile && existing.length() > 0L) {
+                            completed++
+                            change(t0.id) { it.copy(done = maxOf(it.done, count.incrementAndGet()), total = total) }
+                        } else {
+                            window.addLast(index to async { getSeg(playlist.segments[index]) })
+                        }
+                    }
+                    if (window.isNotEmpty()) {
+                        val (index, download) = window.removeFirst()
+                        savePart(files[index], download.await())
+                        completed++
+                        change(t0.id) { it.copy(done = maxOf(it.done, count.incrementAndGet()), total = total) }
+                    }
+                }
+            }
+            return files
+        }
+
         suspend fun grab(list: List<String>, f: File) {
             // Posisi terakhir disimpan di file samping (<nama>.seg: jumlah segmen + panjang file) agar bisa dilanjutkan.
             val side = File(dir, f.name + ".seg")
@@ -1102,7 +1172,7 @@ object Downloader {
 
         if (t0.mediaKind == HlsMediaKind.SUBTITLE) {
             val subtitleTmp = File(dir, t.file.name + ".sub.tmp")
-            grab(vItems, subtitleTmp)
+            grab(videoPlaylist.allItems, subtitleTmp)
             val text = subtitleTmp.readText()
                 .replace(Regex("(?m)^WEBVTT[^\\n]*\\n"), "")
                 .replace(Regex("(?m)^X-TIMESTAMP-MAP=.*\\n"), "")
@@ -1113,9 +1183,110 @@ object Downloader {
             return
         }
 
+        if (isSegmentMux && t0.mediaKind == HlsMediaKind.VIDEO && audioPlaylist != null) {
+            val legacyVideo = File(dir, t.file.name + ".v.tmp")
+            val legacyAudio = File(dir, t.file.name + ".a.tmp")
+            if (hasCompleteLegacyHlsFile(legacyVideo, videoPlaylist.allItems.size) &&
+                hasCompleteLegacyHlsFile(legacyAudio, audioPlaylist.allItems.size)) {
+                try {
+                    t.file.delete()
+                    mux(legacyVideo, legacyAudio, t.file)
+                    legacyVideo.delete()
+                    legacyAudio.delete()
+                    File(dir, legacyVideo.name + ".seg").delete()
+                    File(dir, legacyAudio.name + ".seg").delete()
+                    return
+                } catch (e: Exception) {
+                    t.file.delete()
+                    throw IOException("Gagal menggabung fragmen fMP4 tersimpan: ${e.message}", e)
+                }
+            }
+        }
+
+        if (isSegmentMux && t0.mediaKind == HlsMediaKind.VIDEO && audioPlaylist == null &&
+            hasCompleteLegacyHlsFile(t.file, videoPlaylist.allItems.size)) {
+            return
+        }
+
+        if (isSegmentMux && t0.mediaKind == HlsMediaKind.AUDIO) {
+            val legacyAudio = File(dir, t.file.name + ".a.tmp")
+            if (hasCompleteLegacyHlsFile(legacyAudio, videoPlaylist.allItems.size)) {
+                try {
+                    t.file.delete()
+                    mux(null, legacyAudio, t.file)
+                    legacyAudio.delete()
+                    File(dir, legacyAudio.name + ".seg").delete()
+                    return
+                } catch (e: Exception) {
+                    t.file.delete()
+                    throw IOException("Gagal menggabung fragmen audio fMP4 tersimpan: ${e.message}", e)
+                }
+            }
+        }
+
+        if (isSegmentMux && (t0.mediaKind == HlsMediaKind.AUDIO || t0.mediaKind == HlsMediaKind.VIDEO)) {
+            val singleAudio = t0.mediaKind == HlsMediaKind.AUDIO
+            val separatedAudio = !singleAudio && audioPlaylist != null
+            if (!singleAudio && t.name.endsWith(".ts")) {
+                val mp4 = uniqueFile(t.name.removeSuffix(".ts") + ".mp4")
+                change(t.id) { it.copy(name = mp4.name, file = mp4) }
+                t = t.copy(name = mp4.name, file = mp4)
+            }
+            val inputs = mutableListOf<Fmp4Input>()
+            val fullVideo = File(dir, "full_video_fmp4_${t0.id}.mp4")
+            val fullAudio = File(dir, "full_audio_fmp4_${t0.id}.mp4")
+            try {
+                if (separatedAudio) {
+                    coroutineScope {
+                        val videoFiles = async { grabFmp4(videoPlaylist, videoPartsDir, videoInit) }
+                        val audioFiles = async { grabFmp4(audioPlaylist!!, audioPartsDir, audioInit) }
+                        inputs += Fmp4Input(videoInit, videoFiles.await(), wantVideo = true, wantAudio = false)
+                        inputs += Fmp4Input(audioInit, audioFiles.await(), wantVideo = false, wantAudio = true)
+                    }
+                } else {
+                    val partsDir = if (singleAudio) audioPartsDir else videoPartsDir
+                    val initFile = if (singleAudio) audioInit else videoInit
+                    val files = grabFmp4(videoPlaylist, partsDir, initFile)
+                    inputs += Fmp4Input(
+                        initFile, files,
+                        wantVideo = !singleAudio,
+                        wantAudio = true,
+                        allowEitherTrack = !singleAudio
+                    )
+                }
+                try {
+                    muxFmp4Segments(inputs, t.file)
+                } catch (segmentError: Exception) {
+                    t.file.delete()
+                    if (separatedAudio) {
+                        concatFmp4(inputs[0].init, inputs[0].segments, fullVideo)
+                        concatFmp4(inputs[1].init, inputs[1].segments, fullAudio)
+                        try {
+                            mux(fullVideo, fullAudio, t.file)
+                        } catch (fallbackError: Exception) {
+                            throw IOException(
+                                "Mux fMP4 gagal (${segmentError.message}); fallback juga gagal (${fallbackError.message})",
+                                fallbackError
+                            )
+                        }
+                    } else {
+                        concatFmp4(inputs.single().init, inputs.single().segments, t.file)
+                    }
+                }
+                videoPartsDir.deleteRecursively()
+                audioPartsDir.deleteRecursively()
+                return
+            } finally {
+                fullVideo.delete()
+                fullAudio.delete()
+                File(videoPartsDir, "temp_probe_segment.mp4").delete()
+                File(audioPartsDir, "temp_probe_segment.mp4").delete()
+            }
+        }
+
         if (t0.mediaKind == HlsMediaKind.AUDIO) {
             val audioTmp = File(dir, t.file.name + ".a.tmp")
-            grab(vItems, audioTmp)
+            grab(videoPlaylist.allItems, audioTmp)
             try {
                 mux(null, audioTmp, t.file)
             } catch (e: Exception) {
@@ -1130,12 +1301,12 @@ object Downloader {
             return
         }
 
-        if (aItems.isNotEmpty()) {
+        if (audioPlaylist != null) {
             val vTmp = File(dir, t.file.name + ".v.tmp")
             val aTmp = File(dir, t.file.name + ".a.tmp")
             coroutineScope {
-                val videoDownload = async { grab(vItems, vTmp) }
-                val audioDownload = async { grab(aItems, aTmp) }
+                val videoDownload = async { grab(videoPlaylist.allItems, vTmp) }
+                val audioDownload = async { grab(audioPlaylist.allItems, aTmp) }
                 videoDownload.await()
                 audioDownload.await()
             }
@@ -1154,12 +1325,12 @@ object Downloader {
             return
         }
 
-        if (vFmp4 && t.name.endsWith(".ts")) {               // fMP4: simpan sebagai .mp4
+        if (videoPlaylist.isFmp4 && t.name.endsWith(".ts")) { // fMP4: simpan sebagai .mp4
             val nf = uniqueFile(t.name.removeSuffix(".ts") + ".mp4")
             change(t.id) { it.copy(name = nf.name, file = nf) }
             t = t.copy(name = nf.name, file = nf)
         }
-        grab(vItems, t.file)
+        grab(videoPlaylist.allItems, t.file)
         File(dir, t.file.name + ".seg").delete()
 
         if (t.convert && t.name.endsWith(".ts")) {           // .ts -> .mp4 (bila gagal, .ts tetap dipakai)
@@ -1171,6 +1342,145 @@ object Downloader {
             } catch (e: Exception) {
                 nf.delete()
             }
+        }
+    }
+
+    private data class Fmp4Input(
+        val init: File,
+        val segments: List<File>,
+        val wantVideo: Boolean,
+        val wantAudio: Boolean,
+        val allowEitherTrack: Boolean = false
+    )
+
+    private fun writeProbe(init: File, segment: File, probe: File) {
+        FileOutputStream(probe).use { output ->
+            init.inputStream().use { it.copyTo(output) }
+            segment.inputStream().use { it.copyTo(output) }
+        }
+    }
+
+    /** Process each fMP4 fragment with its initialization segment so MediaExtractor sees moov. */
+    private fun muxFmp4Segments(inputs: List<Fmp4Input>, out: File) {
+        if (inputs.isEmpty() || inputs.any { it.segments.isEmpty() }) {
+            throw IOException("Tidak ada fragmen fMP4 untuk digabung")
+        }
+        val probe = File(inputs.first().init.parentFile, "temp_probe_segment.mp4")
+        val extractors = mutableListOf<MediaExtractor>()
+        val maps = mutableListOf<IntArray>()
+        val muxer = MediaMuxer(out.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var started = false
+        var expectedTracks = 0
+        try {
+            var trackCount = 0
+            for (input in inputs) {
+                writeProbe(input.init, input.segments.first(), probe)
+                val extractor = MediaExtractor()
+                extractors += extractor
+                extractor.setDataSource(probe.path)
+                val map = IntArray(extractor.trackCount) { -1 }
+                var gotVideo = false
+                var gotAudio = false
+                for (i in 0 until extractor.trackCount) {
+                    val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                    val isVideo = mime.startsWith("video/")
+                    val isAudio = mime.startsWith("audio/")
+                    if ((input.wantVideo && isVideo && !gotVideo) ||
+                        (input.wantAudio && isAudio && !gotAudio)) {
+                        map[i] = muxer.addTrack(extractor.getTrackFormat(i))
+                        extractor.selectTrack(i)
+                        trackCount++
+                        if (isVideo) gotVideo = true else gotAudio = true
+                    }
+                }
+                if ((!gotVideo && !gotAudio) ||
+                    (!input.allowEitherTrack && input.wantVideo && !gotVideo) ||
+                    (!input.allowEitherTrack && input.wantAudio && !gotAudio)) {
+                    throw IOException("Sumber tidak memiliki trek media yang diharapkan")
+                }
+                maps += map
+                extractor.release()
+                extractors.removeAt(extractors.lastIndex)
+                probe.delete()
+            }
+            if (trackCount == 0) throw IOException("Tidak ada trek fMP4 yang dapat digabung")
+            expectedTracks = trackCount
+            muxer.start()
+            started = true
+            val lastPts = LongArray(trackCount) { -1L }
+            val buffer = ByteBuffer.allocate(8 shl 20)
+            val info = MediaCodec.BufferInfo()
+
+            for (inputIndex in inputs.indices) {
+                val input = inputs[inputIndex]
+                val map = maps[inputIndex]
+                for (segment in input.segments) {
+                    writeProbe(input.init, segment, probe)
+                    val extractor = MediaExtractor()
+                    try {
+                        extractor.setDataSource(probe.path)
+                        for (i in 0 until extractor.trackCount) {
+                            if (map.getOrElse(i) { -1 } >= 0) extractor.selectTrack(i)
+                        }
+                        val shiftByTrack = LongArray(map.size)
+                        val hasShift = BooleanArray(map.size)
+                        while (extractor.sampleTrackIndex >= 0) {
+                            val sourceTrack = extractor.sampleTrackIndex
+                            val destinationTrack = map.getOrElse(sourceTrack) { -1 }
+                            if (destinationTrack >= 0) {
+                                buffer.clear()
+                                val size = extractor.readSampleData(buffer, 0)
+                                if (size >= 0) {
+                                    val sourcePts = extractor.sampleTime
+                                    if (sourcePts < 0L) throw IOException("Timestamp fMP4 tidak valid")
+                                    if (!hasShift[sourceTrack]) {
+                                        shiftByTrack[sourceTrack] =
+                                            (lastPts[destinationTrack] + 1L - sourcePts).coerceAtLeast(0L)
+                                        hasShift[sourceTrack] = true
+                                    }
+                                    val pts = maxOf(
+                                        sourcePts + shiftByTrack[sourceTrack],
+                                        lastPts[destinationTrack] + 1L
+                                    )
+                                    lastPts[destinationTrack] = pts
+                                    val flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                    } else 0
+                                    info.set(0, size, pts, flags)
+                                    muxer.writeSampleData(destinationTrack, buffer, info)
+                                }
+                            }
+                            extractor.advance()
+                        }
+                    } finally {
+                        extractor.release()
+                        probe.delete()
+                    }
+                }
+            }
+            muxer.stop()
+            started = false
+        } finally {
+            probe.delete()
+            if (started) try { muxer.stop() } catch (_: Exception) { }
+            muxer.release()
+            extractors.forEach { it.release() }
+        }
+        val verify = MediaExtractor()
+        try {
+            verify.setDataSource(out.path)
+            if (verify.trackCount < expectedTracks || (inputs.size > 1 && verify.trackCount < 2)) {
+                throw IOException("Hasil mux fMP4 tidak memiliki semua trek")
+            }
+        } finally {
+            verify.release()
+        }
+    }
+
+    private fun concatFmp4(init: File, segments: List<File>, out: File) {
+        FileOutputStream(out).use { output ->
+            init.inputStream().use { it.copyTo(output) }
+            segments.forEach { segment -> segment.inputStream().use { it.copyTo(output) } }
         }
     }
 

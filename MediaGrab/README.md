@@ -11,7 +11,7 @@ Browser dengan pemblokir iklan, penangkap media, dan download manager (Kotlin + 
 - Browser: blokir iklan (blocklist.txt), blokir pop-up/redirect skema aneh, mode desktop, markah, muat ulang, hapus cache/cookie.
 - Penangkap media: deteksi lewat request jaringan (mp4, webm, mkv, mp3, m4a, aac, ogg, m3u8, mpd) dan lewat tag <video>/<audio>/og:video.
 - Download manager: antrean (3 bersamaan), jeda/lanjut, daftar tersimpan antar sesi, notifikasi progres + Foreground Service, suara notifikasi saat selesai, opsi Wi-Fi saja.
-- HLS (.m3u8) tanpa enkripsi: pilih kualitas tertinggi, gabung jadi .ts atau .mp4 (fMP4), coba ulang segmen.
+- HLS (.m3u8) tanpa enkripsi: pilih kualitas tertinggi, gabung jadi .ts atau .mp4 (fMP4); init segment `EXT-X-MAP` disimpan terpisah, fragmen fMP4 diproses dengan init header dan dapat dilanjutkan tanpa mengunduh ulang fragmen yang tersimpan.
 - Dialog "Berkas terdeteksi!" gaya 1DM: tiap kualitas HLS (resolusi, perkiraan ukuran, jumlah bagian, durasi) tampil sebagai pilihan sendiri, "Video + audio" atau "Tidak ada suara".
 - Audio terpisah (EXT-X-MEDIA) diunduh lalu digabung dengan video menjadi MP4 (MediaMuxer, eksperimental).
 - Dialog "Unduh berkas!": ubah tautan dan nama file, judul halaman sebagai nama, estimasi ukuran, pilihan 1/4/8/16 koneksi, Wi-Fi saja, coba lagi, konversi .ts ke .mp4, tombol Tambah (antre, dijeda) / Mulai. Tautan manual juga meminta konfirmasi sebelum dimulai.
@@ -25,7 +25,7 @@ Browser dengan pemblokir iklan, penangkap media, dan download manager (Kotlin + 
 - Pemutar bawaan sederhana.
 - Terima tautan lewat menu Bagikan dari aplikasi lain.
 
-- Lanjutkan unduhan: jeda atau gagal tidak menghapus bagian yang sudah terunduh. File HTTP dilanjutkan lewat Range (per bagian untuk multi-koneksi), HLS dilanjutkan dari segmen terakhir (posisi disimpan di berkas .seg), termasuk bila aplikasi tertutup.
+- Lanjutkan unduhan: jeda atau gagal tidak menghapus bagian yang sudah terunduh. File HTTP dilanjutkan lewat Range (per bagian untuk multi-koneksi), HLS dilanjutkan dari segmen tersimpan (posisi .seg atau fragmen fMP4 individual), termasuk bila aplikasi tertutup.
 - Perbarui link (gaya 1DM): untuk unduhan Galat atau Dijeda, menu item > "Perbarui link". Tempel link baru, atau "Cari link baru di peramban": buka halaman asal, ketuk ikon Unduh, lalu pilih berkas pengganti. Unduhan lanjut dari bagian yang ada tanpa mengulang. HTTP: bila ukuran berkas di link baru berbeda, unduhan ditolak agar file tidak rusak.
 
 - Ketuk unduhan yang gagal atau kedaluwarsa: dialog "Konfirmasi!" (gaya 1DM) menawarkan "Buka di peramban" (segarkan link lewat halaman asal) atau "Lanjutkan" (coba lagi dari bagian yang sudah ada). Galat HTTP 401/403 dan 404/410 diberi pesan yang menyarankan Perbarui link.

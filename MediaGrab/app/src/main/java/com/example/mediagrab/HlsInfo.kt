@@ -19,7 +19,9 @@ data class HlsOption(
     val durationSec: Double,
     val estBytes: Long,
     val encrypted: Boolean,
-    val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO
+    val mediaKind: HlsMediaKind = HlsMediaKind.VIDEO,
+    val videoInitUrl: String? = null,
+    val audioInitUrl: String? = null
 ) {
     val videoUrl: String? get() = if (mediaKind == HlsMediaKind.VIDEO) url else null
 }
@@ -45,9 +47,20 @@ object HlsInfo {
         Regex("([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)").findAll(line.substringAfter(':'))
             .associate { it.groupValues[1] to it.groupValues[2].trim('"') }
 
-    private class Info(val segments: Int, val duration: Double, val encrypted: Boolean)
+    private class Info(
+        val segments: Int,
+        val duration: Double,
+        val encrypted: Boolean,
+        val initUrl: String?
+    )
 
-    private fun infoOf(text: String): Info {
+    internal fun initSegmentUrl(manifestUrl: String, text: String): String? {
+        val line = text.lineSequence().firstOrNull { it.startsWith("#EXT-X-MAP:") } ?: return null
+        val uri = attrs(line)["URI"] ?: return null
+        return resolveMediaUrl(manifestUrl, uri)
+    }
+
+    private fun infoOf(manifestUrl: String, text: String): Info {
         var dur = 0.0
         var n = 0
         var enc = false
@@ -61,16 +74,19 @@ object HlsInfo {
                 enc = true
             }
         }
-        return Info(n, dur, enc)
+        return Info(n, dur, enc, initSegmentUrl(manifestUrl, text))
     }
 
     /** Baca playlist HLS; bila master, kembalikan semua varian kualitas (video+audio dan video saja). */
     suspend fun load(url: String, headers: Map<String, String>): List<HlsOption> = withContext(Dispatchers.IO) {
         val text = get(url, headers)
         if (!text.contains("#EXT-X-STREAM-INF")) {
-            val i = infoOf(text)
+            val i = infoOf(url, text)
             return@withContext listOf(
-                HlsOption(url, null, 0, 0, 0L, null, true, i.segments, i.duration, 0L, i.encrypted)
+                HlsOption(
+                    url, null, 0, 0, 0L, null, true, i.segments, i.duration, 0L, i.encrypted,
+                    videoInitUrl = i.initUrl
+                )
             )
         }
         val lines = text.lines()
@@ -78,7 +94,7 @@ object HlsInfo {
             .filter { !it["URI"].isNullOrEmpty() }
         val cache = HashMap<String, Info?>()
         fun info(u: String): Info? = cache.getOrPut(u) {
-            try { infoOf(get(u, headers)) } catch (e: Exception) { null }
+            try { infoOf(u, get(u, headers)) } catch (e: Exception) { null }
         }
 
         val seen = HashSet<String>()
@@ -110,7 +126,10 @@ object HlsInfo {
                 val videoEst = if (dur > 0 && bw > 0)
                     ((bw - 16_000L).coerceAtLeast(0L) * dur / 8).toLong()
                 else est
-                result.add(HlsOption(vUrl, null, w, h, bw, null, false, seg, dur, videoEst, enc))
+                result.add(HlsOption(
+                    vUrl, null, w, h, bw, null, false, seg, dur, videoEst, enc,
+                    videoInitUrl = vi?.initUrl
+                ))
                 audioRends.forEach { rend ->
                     val aUrl = resolveMediaUrl(url, rend["URI"]!!)
                     val ai = info(aUrl)
@@ -120,15 +139,21 @@ object HlsInfo {
                     result.add(
                         HlsOption(vUrl, aUrl, w, h, bw, lang, true,
                             seg + (ai?.segments ?: 0), maxOf(dur, aDur), videoEst + aEst,
-                            enc || (ai?.encrypted == true))
+                            enc || (ai?.encrypted == true),
+                            videoInitUrl = vi?.initUrl,
+                            audioInitUrl = ai?.initUrl)
                     )
                     if (seenAudio.add(aUrl)) {
                         result.add(HlsOption(aUrl, null, 0, 0, 0L, lang, true,
-                            ai?.segments ?: 0, aDur, aEst, ai?.encrypted ?: false, HlsMediaKind.AUDIO))
+                            ai?.segments ?: 0, aDur, aEst, ai?.encrypted ?: false, HlsMediaKind.AUDIO,
+                            audioInitUrl = ai?.initUrl))
                     }
                 }
             } else {
-                result.add(HlsOption(vUrl, null, w, h, bw, null, true, seg, dur, est, enc))
+                result.add(HlsOption(
+                    vUrl, null, w, h, bw, null, true, seg, dur, est, enc,
+                    videoInitUrl = vi?.initUrl
+                ))
             }
 
             val subtitleGroup = a["SUBTITLES"]
