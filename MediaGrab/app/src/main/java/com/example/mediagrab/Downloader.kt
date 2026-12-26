@@ -1676,7 +1676,9 @@ object Downloader {
                 if ((video != null && audio != null && (!gotV || !gotA)) ||
                     (audio != null && video == null && !gotA) ||
                     (video != null && audio == null && !gotV && !gotA)) {
-                    throw IOException("Sumber tidak memiliki trek media yang diharapkan")
+                    val head = file.inputStream().use { st -> val b = ByteArray(16); val n = st.read(b); String(b, 0, maxOf(n, 0), Charsets.ISO_8859_1) }
+                    val mimes = (0 until ex.trackCount).joinToString { ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty() }
+                    throw IOException("Sumber tidak memiliki trek media yang diharapkan [trek=${ex.trackCount} $mimes; ukuran=${file.length()}; awal=${head.filter { it.code in 33..126 }}]")
                 }
                 maps.add(map)
             }
