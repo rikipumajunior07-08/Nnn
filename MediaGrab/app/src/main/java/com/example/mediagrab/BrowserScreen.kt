@@ -78,15 +78,6 @@ fun BrowserScreen(
     BoxWithConstraints(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         val wideLayout = maxWidth >= 600.dp || state.desktop
         Row(Modifier.fillMaxSize()) {
-        if (wideLayout) {
-            MediaGrabRail(
-                active = "Browser",
-                onBrowser = {},
-                onDownloads = onOpenDownloads,
-                onAddLink = { showAddLink = true },
-                onSettings = onOpenSettings
-            )
-        }
         Column(Modifier.weight(1f).fillMaxHeight()) {
             // Strip tab dihapus; tab dibuka lewat menu titik tiga (Tab baru / Daftar tab)
             // Toolbar Navigasi & URL Tunggal Ala Edge Desktop

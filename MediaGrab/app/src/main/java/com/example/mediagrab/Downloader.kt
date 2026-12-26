@@ -1148,7 +1148,18 @@ object Downloader {
         } else {
             videoPlaylist.allItems.size + (audioPlaylist?.allItems?.size ?: 0)
         }).toLong()
-        change(t0.id) { it.copy(totalParts = total.toInt(), threads = conns) }
+        // Potongan lama hanya dipakai ulang bila berasal dari playlist yang sama (token CDN diabaikan).
+        if (isSegmentMux) listOf(videoPartsDir to videoPlaylist, audioPartsDir to audioPlaylist).forEach { (partsDir, playlist) ->
+            if (playlist == null) return@forEach
+            val signature = playlist.allItems.joinToString("\n") {
+                it.substringBefore('?').substringBefore('#').split('/').takeLast(3).joinToString("/")
+            }
+            val mark = File(partsDir, "playlist.txt")
+            if (partsDir.exists() && (!mark.isFile || mark.readText() != signature)) partsDir.deleteRecursively()
+            partsDir.mkdirs()
+            mark.writeText(signature)
+        }
+        change(t0.id) { it.copy(done = 0, totalParts = total.toInt(), threads = conns) }
         val count = AtomicLong(0L)
         val downloadedByteCount = AtomicLong(0L)
 
@@ -1517,7 +1528,8 @@ object Downloader {
                     if ((!gotVideo && !gotAudio) ||
                         (!input.allowEitherTrack && input.wantVideo && !gotVideo) ||
                         (!input.allowEitherTrack && input.wantAudio && !gotAudio)) {
-                        throw IOException("Sumber tidak memiliki trek media yang diharapkan")
+                        val head = probe.inputStream().use { st -> val b = ByteArray(12); val n = st.read(b); String(b, 0, maxOf(n, 0), Charsets.ISO_8859_1) }
+                        throw IOException("Sumber tidak memiliki trek media yang diharapkan (trek=${extractor.trackCount}, init=${input.init?.length() ?: 0} B, awal=${head.filter { it.code in 32..126 }})")
                     }
                 } finally {
                     extractor.release()
