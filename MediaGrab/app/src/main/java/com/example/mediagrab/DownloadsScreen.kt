@@ -673,17 +673,18 @@ private fun TaskRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            if (running && canResume) {
+            val paused = t.state == DlState.PAUSED
+            if ((running || paused) && canResume) {
                 Spacer(Modifier.width(3.dp))
                 IconButton(
-                    onClick = { Downloader.pause(t.id) },
-                    modifier = Modifier.size(26.dp).background(Color(0xFFFFC107), CircleShape)
+                    onClick = { if (paused) Downloader.resume(t.id) else Downloader.pause(t.id) },
+                    modifier = Modifier.size(20.dp).background(Color(0xFFFFC107), CircleShape)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Pause,
-                        contentDescription = "Jeda",
+                        imageVector = if (paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = if (paused) "Lanjut" else "Jeda",
                         tint = Color(0xFF0E0E10),
-                        modifier = Modifier.size(13.dp)
+                        modifier = Modifier.size(12.dp)
                     )
                 }
             }
