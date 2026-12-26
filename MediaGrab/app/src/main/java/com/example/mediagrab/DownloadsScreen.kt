@@ -251,15 +251,6 @@ fun DownloadsScreen(
     BoxWithConstraints(modifier.fillMaxSize()) {
         val desktopLayout = maxWidth >= 600.dp
         Row(Modifier.fillMaxSize()) {
-        if (desktopLayout) {
-            MediaGrabRail(
-                active = "Downloads",
-                onBrowser = onOpenBrowser,
-                onDownloads = {},
-                onAddLink = { showAdd = true },
-                onSettings = onOpenSettings
-            )
-        }
     Column(Modifier.weight(1f).fillMaxHeight().background(Color(0xFF0E0E10))) {
         // 1. Header besar + ringkasan
         Row(
