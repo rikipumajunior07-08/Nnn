@@ -905,6 +905,7 @@ class BrowserState(private val context: Context, val prefs: Prefs) {
     val desktop: Boolean get() = current.desktop
     val media get() = current.media
     val variants get() = current.variants
+    val probeErrors get() = current.probeErrors
     val dashVariants get() = current.dashVariants
     val sizes get() = current.sizes
     val probed get() = current.probed
