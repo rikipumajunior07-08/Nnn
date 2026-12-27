@@ -932,7 +932,8 @@ object Downloader {
     private data class ResolvedHlsPlaylist(
         val url: String,
         val text: String,
-        val defaultAudioUrl: String? = null
+        val defaultAudioUrl: String? = null,
+        val resolution: String? = null
     )
 
     private fun hlsAttributes(line: String): Map<String, String> =
@@ -943,6 +944,7 @@ object Downloader {
         var playUrl = url
         var text = hget(playUrl, h)
         var defaultAudioUrl: String? = null
+        var resolution: String? = null
         if (text.contains("#EXT-X-STREAM-INF")) {
             val lines = text.lines()
             val audioRenditions = lines.filter { it.startsWith("#EXT-X-MEDIA:") }
@@ -958,6 +960,7 @@ object Downloader {
             }
             val (variant, attributes) = best ?: throw IOException("Playlist tidak valid")
             playUrl = resolveMediaUrl(playUrl, variant)
+            resolution = attributes["RESOLUTION"]
             val audioGroup = attributes["AUDIO"]
             val rendition = audioRenditions.filter { it["GROUP-ID"] == audioGroup }
                 .firstOrNull { it["DEFAULT"] == "YES" }
@@ -967,7 +970,7 @@ object Downloader {
             defaultAudioUrl = rendition?.get("URI")?.let { resolveMediaUrl(url, it) }
             text = hget(playUrl, h)
         }
-        return ResolvedHlsPlaylist(playUrl, text, defaultAudioUrl)
+        return ResolvedHlsPlaylist(playUrl, text, defaultAudioUrl, resolution)
     }
 
     private data class HlsPlaylist(
@@ -1127,6 +1130,7 @@ object Downloader {
         }
 
         val resolvedVideo = resolvePlaylist(t.url, h)
+        resolvedVideo.resolution?.let { r -> change(t0.id) { it.copy(resolution = r) } }
         val videoPlaylist = segmentsOf(resolvedVideo.url, resolvedVideo.text)
         val audioUrl = t0.audioUrl ?: resolvedVideo.defaultAudioUrl
         val audioPlaylist = if (audioUrl != null) {
@@ -1693,6 +1697,12 @@ object Downloader {
             // Waktu sampel bisa negatif (priming audio); akhir berkas ditandai sampleTrackIndex < 0.
             val offset = minOf(0L, exs.filter { it.sampleTrackIndex >= 0 }.minOfOrNull { it.sampleTime } ?: 0L)
             val written = IntArray(tracks)
+            val isVideo = BooleanArray(tracks)
+            exs.forEachIndexed { k, e ->
+                maps[k].forEachIndexed { t, d ->
+                    if (d >= 0) isVideo[d] = e.getTrackFormat(t).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+                }
+            }
             while (true) {
                 var best = -1
                 var bestT = Long.MAX_VALUE
@@ -1708,7 +1718,9 @@ object Downloader {
                     val n = ex.readSampleData(buf, 0)
                     if (n >= 0) {
                         var pts = bestT - offset
-                        if (pts <= lastPtsByTrack[dst]) {
+                        // Video dengan B-frame punya pts maju-mundur; memaksanya naik membuat video patah-patah.
+                        val keepOrder = isVideo[dst] && android.os.Build.VERSION.SDK_INT >= 25
+                        if (!keepOrder && pts <= lastPtsByTrack[dst]) {
                             pts = lastPtsByTrack[dst] + 1L
                         }
                         lastPtsByTrack[dst] = pts

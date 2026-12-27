@@ -243,6 +243,7 @@ class TabState(
     var zoomPercent by mutableIntStateOf(100)        // zoom halaman saat ini (100% = ukuran biasa)
     private var curScale = 0f
     val media = mutableStateListOf<MediaItem>()
+    val probeErrors = mutableStateMapOf<String, String>()
     val variants = mutableStateMapOf<String, List<HlsOption>>()   // m3u8 -> pilihan kualitas
     val dashVariants = mutableStateMapOf<String, List<DashOption>>()
     val sizes = mutableStateMapOf<String, Long>()                 // url -> ukuran (byte)
@@ -797,7 +798,21 @@ class TabState(
         val h = buildHeaders(item)
         scope.launch {
             try {
-                if (item.type == "m3u8") variants[item.url] = HlsInfo.load(item.url, h)
+                if (item.type == "m3u8") {
+                    // Coba 3 kali: kegagalan sesaat membuat pilihan resolusi dan audio hilang.
+                    for (attempt in 1..3) {
+                        try {
+                            variants[item.url] = HlsInfo.load(item.url, h)
+                            probeErrors.remove(item.url)
+                            break
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            probeErrors[item.url] = e.message ?: e.javaClass.simpleName
+                            if (attempt < 3) kotlinx.coroutines.delay(1500L * attempt)
+                        }
+                    }
+                }
                 else if (item.type == "mpd") dashVariants[item.url] = DashInfo.load(item.url, h)
                 else {
                     val len = MediaProbe.size(item.url, h)
@@ -830,7 +845,7 @@ class TabState(
     }
 
     fun clearMedia() {
-        media.clear(); variants.clear(); dashVariants.clear(); sizes.clear(); probed.clear()
+        media.clear(); variants.clear(); probeErrors.clear(); dashVariants.clear(); sizes.clear(); probed.clear()
         pending.clear(); pendingCount = 0
     }
 

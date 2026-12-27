@@ -255,6 +255,7 @@ private fun DetectedRow(state: BrowserState, c: Candidate, refresh: Boolean, onC
         add(c.kind)
         if (c.size > 0) add("~${fmtSize(c.size)}")
         if (c.durationSec > 0) add(fmtDur(c.durationSec))
+        state.probeErrors[c.item.url]?.let { add("Gagal analisis: $it") }
     }.joinToString(" • ")
     var menu by remember { mutableStateOf(false) }
     Row(
