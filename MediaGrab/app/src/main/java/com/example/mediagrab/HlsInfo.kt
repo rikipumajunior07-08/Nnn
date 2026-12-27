@@ -33,7 +33,9 @@ object HlsInfo {
         val req = Request.Builder().url(url).apply { headers.forEach { (k, v) -> header(k, v) } }.build()
         return client.newCall(req).execute().use { r ->
             val contentType = r.body?.contentType()?.let { "${it.type}/${it.subtype}" }
-            if (r.code != 200 && r.code != 206) throw IOException("HTTP ${r.code} saat membaca playlist HLS")
+            if (r.code != 200 && r.code != 206) throw IOException(
+                "HTTP ${r.code} saat membaca playlist HLS [${r.request.url.host}: ${r.body?.string()?.take(60)?.replace('\n', ' ')}]"
+            )
             if (contentType?.equals("text/html", true) == true ||
                 contentType?.equals("application/json", true) == true ||
                 contentType?.equals("text/json", true) == true) {

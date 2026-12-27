@@ -131,6 +131,7 @@ fun FloatingDownloads(
                     }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(Brush.horizontalGradient(listOf(Color.Transparent, cs.primary, Color.Transparent))))
 
+                    androidx.compose.runtime.LaunchedEffect(Unit) { state.retryFailedProbes() }
                     val targetTask = tg?.let { id -> tasks.firstOrNull { it.id == id } }
                     val cands = rankRefreshCandidates(buildCandidates(state), targetTask)
                     val activeCount = tasks.count { it.state == DlState.RUNNING || it.state == DlState.QUEUED }

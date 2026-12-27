@@ -794,6 +794,11 @@ class TabState(
     }
 
     /** Periksa media di latar belakang: varian kualitas HLS atau ukuran file. */
+    /** Analisis ulang yang gagal, dipanggil saat panel dibuka. */
+    fun retryFailedProbes() {
+        media.filter { it.url in probeErrors }.forEach { probeErrors.remove(it.url); probe(it) }
+    }
+
     private fun probe(item: MediaItem) {
         val h = buildHeaders(item)
         scope.launch {
@@ -909,6 +914,7 @@ class BrowserState(private val context: Context, val prefs: Prefs) {
     val media get() = current.media
     val variants get() = current.variants
     val probeErrors get() = current.probeErrors
+    fun retryFailedProbes() = current.retryFailedProbes()
     val dashVariants get() = current.dashVariants
     val sizes get() = current.sizes
     val probed get() = current.probed
