@@ -676,9 +676,11 @@ private fun TaskRow(
             val paused = t.state == DlState.PAUSED
             if ((running || paused) && canResume) {
                 Spacer(Modifier.width(3.dp))
-                IconButton(
-                    onClick = { if (paused) Downloader.resume(t.id) else Downloader.pause(t.id) },
-                    modifier = Modifier.size(20.dp).background(Color(0xFFFFC107), CircleShape)
+                // Box biasa: IconButton memaksa area 48dp sehingga lingkarannya tetap besar.
+                Box(
+                    Modifier.size(22.dp).clip(CircleShape).background(Color(0xFFFFC107))
+                        .clickable { if (paused) Downloader.resume(t.id) else Downloader.pause(t.id) },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = if (paused) Icons.Default.PlayArrow else Icons.Default.Pause,

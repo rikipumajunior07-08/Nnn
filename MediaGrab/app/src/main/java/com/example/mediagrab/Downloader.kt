@@ -1690,12 +1690,15 @@ object Downloader {
             val buf = ByteBuffer.allocate(8 shl 20)
             val info = MediaCodec.BufferInfo()
             val lastPtsByTrack = LongArray(tracks) { -1L }
+            // Waktu sampel bisa negatif (priming audio); akhir berkas ditandai sampleTrackIndex < 0.
+            val offset = minOf(0L, exs.filter { it.sampleTrackIndex >= 0 }.minOfOrNull { it.sampleTime } ?: 0L)
+            val written = IntArray(tracks)
             while (true) {
                 var best = -1
                 var bestT = Long.MAX_VALUE
                 for (i in exs.indices) {
                     val st = exs[i].sampleTime
-                    if (st >= 0 && st < bestT) { bestT = st; best = i }
+                    if (exs[i].sampleTrackIndex >= 0 && st < bestT) { bestT = st; best = i }
                 }
                 if (best < 0) break
                 val ex = exs[best]
@@ -1704,7 +1707,7 @@ object Downloader {
                     buf.clear()
                     val n = ex.readSampleData(buf, 0)
                     if (n >= 0) {
-                        var pts = bestT
+                        var pts = bestT - offset
                         if (pts <= lastPtsByTrack[dst]) {
                             pts = lastPtsByTrack[dst] + 1L
                         }
@@ -1716,10 +1719,12 @@ object Downloader {
                         }
                         info.set(0, n, pts, flags)
                         muxer.writeSampleData(dst, buf, info)
+                        written[dst]++
                     }
                 }
                 ex.advance()
             }
+            if (written.any { it == 0 }) throw IOException("Ada trek tanpa sampel [sampel=${written.joinToString("/")}]")
             muxer.stop()
             started = false
         } finally {
