@@ -799,17 +799,20 @@ class TabState(
         scope.launch {
             try {
                 if (item.type == "m3u8") {
-                    // Coba 3 kali: kegagalan sesaat membuat pilihan resolusi dan audio hilang.
-                    for (attempt in 1..3) {
+                    // Cookie CDN bisa baru terpasang setelah pemutar jalan, jadi percobaan ulang memakai cookie terbaru.
+                    for (attempt in 1..5) {
                         try {
-                            variants[item.url] = HlsInfo.load(item.url, h)
+                            val headers = if (attempt == 1) h else buildHeaders(
+                                item.copy(headers = item.headers.filterKeys { !it.equals("Cookie", true) })
+                            )
+                            variants[item.url] = HlsInfo.load(item.url, headers)
                             probeErrors.remove(item.url)
                             break
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (e: Exception) {
                             probeErrors[item.url] = e.message ?: e.javaClass.simpleName
-                            if (attempt < 3) kotlinx.coroutines.delay(1500L * attempt)
+                            if (attempt < 5) kotlinx.coroutines.delay(2000L * attempt)
                         }
                     }
                 }
